@@ -1,0 +1,23 @@
+FROM ubuntu:24.04
+COPY --from=ghcr.io/astral-sh/uv:0.11.21 /uv /usr/local/bin/uv
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
+    VIRTUAL_ENV=/opt/internnav_venv PATH=/opt/internnav_venv/bin:$PATH \
+    NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv ca-certificates libglib2.0-0 libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/internnav_venv
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /opt/internnav_venv/bin/python \
+    --index-url "$TORCH_INDEX_URL" torch==2.6.0+cu124 torchvision==0.21.0+cu124
+COPY docker/arena/requirements.model.txt /opt/requirements.model.txt
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /opt/internnav_venv/bin/python -r /opt/requirements.model.txt \
+    && uv pip check --python /opt/internnav_venv/bin/python \
+    && python -c 'import torch, torchvision, transformers, diffusers, flask; assert torch.version.cuda == "12.4"'
+# Model code and weights are mounted read-only by Compose; only dependencies live here.
+WORKDIR /workspace/InternNav

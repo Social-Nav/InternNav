@@ -1,0 +1,20 @@
+# Compatibility overlay for the original installed dependency/cache volumes.
+services:
+  model:
+    environment:
+      HF_HOME: /home/arena/.cache/huggingface
+      UV_CACHE_DIR: /home/arena/.cache/uv
+    volumes:
+      - venv:/opt/internnav_venv:ro
+      - hf_cache:/home/arena/.cache/huggingface
+      - uv_cache:/home/arena/.cache/uv
+volumes:
+  venv:
+    external: true
+    name: ${INTERNNAV_MODEL_VENV_VOLUME:-arena-arena_ws_internnav_venv}
+  hf_cache:
+    external: true
+    name: ${INTERNNAV_MODEL_HF_VOLUME:-arena-arena_ws_internnav_hf_cache}
+  uv_cache:
+    external: true
+    name: ${INTERNNAV_MODEL_UV_VOLUME:-arena-arena_ws_internnav_uv_cache}

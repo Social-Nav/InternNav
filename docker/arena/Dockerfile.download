@@ -1,0 +1,5 @@
+FROM python:3.12-slim-bookworm
+RUN --mount=type=cache,target=/root/.cache/pip pip install huggingface-hub==0.36.2
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HF_HOME=/outputs/download-cache
+COPY docker/arena/download_model.py /opt/download_model.py
+ENTRYPOINT ["python", "/opt/download_model.py"]

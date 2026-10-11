@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Explicit model management; never touch another model or simulation container.
+set -euo pipefail
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+verb=${1:-help}
+if (($#)); then shift; fi
+runtime=${INTERNNAV_MODEL_RUNTIME:-preinstalled}
+case "$runtime" in standalone|preinstalled) ;; *)
+  echo "Unknown INTERNNAV_MODEL_RUNTIME: $runtime (standalone or preinstalled)" >&2; exit 2 ;;
+esac
+# Build/download always prepare the portable standalone deployment.
+if [[ "$verb" == build || "$verb" == download ]]; then runtime=standalone; fi
+export INTERNNAV_ARENA_REPO=$repo
+export INTERNNAV_ARENA_OUTPUT_DIR=${INTERNNAV_ARENA_OUTPUT_DIR:-${repo}/output/arena}
+export INTERNNAV_HOST_UID=${INTERNNAV_HOST_UID:-$(id -u)}
+export INTERNNAV_HOST_GID=${INTERNNAV_HOST_GID:-$(id -g)}
+export INTERNNAV_MODEL_PROJECT=${INTERNNAV_MODEL_PROJECT:-internnav-arena}
+if [[ "$runtime" == standalone ]]; then
+  export INTERNNAV_MODEL_IMAGE=${INTERNNAV_MODEL_IMAGE:-internnav-arena-model:py312-cu124}
+  export INTERNNAV_MODEL_DIR=${INTERNNAV_MODEL_DIR:-${repo}/models}
+else
+  export INTERNNAV_MODEL_IMAGE=${INTERNNAV_MODEL_IMAGE:-arena_internnav}
+  export INTERNNAV_MODEL_DIR=${INTERNNAV_MODEL_DIR:-/media/kaizhen/data/vln_ws/InternNav/models}
+fi
+compose=(docker compose -f "$repo/docker/arena/compose.model.yaml")
+if [[ "$runtime" == preinstalled ]]; then
+  compose+=(-f "$repo/docker/arena/compose.model.preinstalled.yaml")
+fi
+compose+=(--project-directory "$repo" --project-name "$INTERNNAV_MODEL_PROJECT")
+
+prepare_output() {
+  mkdir -p "$INTERNNAV_ARENA_OUTPUT_DIR"
+  INTERNNAV_ARENA_OUTPUT_DIR=$(cd "$INTERNNAV_ARENA_OUTPUT_DIR" && pwd)
+  export INTERNNAV_ARENA_OUTPUT_DIR
+}
+
+check_runtime() {
+  docker image inspect "$INTERNNAV_MODEL_IMAGE" >/dev/null || {
+    echo "Missing InternNav model image: $INTERNNAV_MODEL_IMAGE. For standalone: scripts/internnav-arena model build" >&2
+    exit 2
+  }
+  if [[ "$runtime" == preinstalled ]]; then
+    for volume in "${INTERNNAV_MODEL_VENV_VOLUME:-arena-arena_ws_internnav_venv}" \
+      "${INTERNNAV_MODEL_HF_VOLUME:-arena-arena_ws_internnav_hf_cache}" \
+      "${INTERNNAV_MODEL_UV_VOLUME:-arena-arena_ws_internnav_uv_cache}"; do
+      docker volume inspect "$volume" >/dev/null || {
+        echo "Missing preinstalled model environment/cache volume: $volume; use standalone for a new installation." >&2
+        exit 2
+      }
+    done
+  fi
+  python3 "$repo/docker/arena/download_model.py" --check-local || {
+    echo "Check INTERNNAV_MODEL_DIR=$INTERNNAV_MODEL_DIR; download weights before starting." >&2; exit 2;
+  }
+  INTERNNAV_MODEL_DIR=$(cd "$INTERNNAV_MODEL_DIR" && pwd)
+  export INTERNNAV_MODEL_DIR
+  prepare_output
+}
+
+case "$verb" in
+  build)
+    exec docker build --network host -f "$repo/docker/arena/Dockerfile.model" \
+      --build-arg "HTTP_PROXY=${HTTP_PROXY:-}" --build-arg "HTTPS_PROXY=${HTTPS_PROXY:-}" \
+      --build-arg "NO_PROXY=${NO_PROXY:-}" -t "$INTERNNAV_MODEL_IMAGE" "$repo" "$@"
+    ;;
+  download)
+    prepare_output
+    mkdir -p "$INTERNNAV_MODEL_DIR"
+    INTERNNAV_MODEL_DIR=$(cd "$INTERNNAV_MODEL_DIR" && pwd)
+    downloader=${INTERNNAV_DOWNLOAD_IMAGE:-internnav-arena-download:py312}
+    if ! docker image inspect "$downloader" >/dev/null 2>&1; then
+      docker build --network host -f "$repo/docker/arena/Dockerfile.download" \
+        --build-arg "HTTP_PROXY=${HTTP_PROXY:-}" --build-arg "HTTPS_PROXY=${HTTPS_PROXY:-}" \
+        --build-arg "NO_PROXY=${NO_PROXY:-}" -t "$downloader" "$repo"
+    fi
+    access=rw
+    for arg in "$@"; do if [[ "$arg" == --verify-only ]]; then access=ro; fi; done
+    exec docker run --rm --network host --user "$INTERNNAV_HOST_UID:$INTERNNAV_HOST_GID" \
+      -e HF_TOKEN -e HF_ENDPOINT -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY \
+      -e INTERNNAV_MODEL_DIR=/models -e INTERNNAV_DOWNLOAD_REPORT=/outputs/download.json \
+      -v "$INTERNNAV_MODEL_DIR:/models:$access" -v "$INTERNNAV_ARENA_OUTPUT_DIR:/outputs:rw" \
+      "$downloader" "$@"
+    ;;
+  start)
+    check_runtime
+    exec "${compose[@]}" up -d --no-build --pull never "$@" model
+    ;;
+  restart)
+    check_runtime
+    exec "${compose[@]}" restart "$@" model
+    ;;
+  stop)
+    exec "${compose[@]}" stop "$@" model
+    ;;
+  logs)
+    exec "${compose[@]}" logs --tail 50 -f "$@" model
+    ;;
+  status)
+    exec "${compose[@]}" ps -a "$@" model
+    ;;
+  help|-h|--help)
+    cat <<'EOF'
+Usage: scripts/internnav-arena model {build|download|start|stop|restart|logs|status}
+  build     Build a standalone Python 3.12/CUDA PyTorch model image (no GPU needed).
+  download  Download pinned DualVLN/depth checkpoints; --verify-only checks hashes.
+  start     Start only the selected Compose project's model service.
+Set INTERNNAV_MODEL_RUNTIME=standalone for a new installation. The default
+preinstalled mode preserves the existing arena_internnav image and external volumes.
+Build/download always prepare standalone; they never start or stop a service.
+Standalone defaults: image internnav-arena-model:py312-cu124, weights <repo>/models.
+Preinstalled defaults: image arena_internnav, weights
+  /media/kaizhen/data/vln_ws/InternNav/models, existing venv/HF/uv volumes.
+Both: project internnav-arena, container internnav-arena-model, 127.0.0.1:5801.
+Environment: INTERNNAV_MODEL_RUNTIME, INTERNNAV_MODEL_IMAGE, INTERNNAV_MODEL_DIR,
+  INTERNNAV_MODEL_PROJECT, INTERNNAV_MODEL_CONTAINER, INTERNNAV_DOWNLOAD_IMAGE,
+  INTERNNAV_MODEL_HOST, INTERNNAV_MODEL_PORT, INTERNNAV_CUDA_VISIBLE_DEVICES,
+  INTERNNAV_MODEL_VENV_VOLUME, INTERNNAV_MODEL_HF_VOLUME, INTERNNAV_MODEL_UV_VOLUME,
+  INTERNNAV_ARENA_OUTPUT_DIR, INTERNNAV_HOST_UID, INTERNNAV_HOST_GID.
+Stop a model before changing its runtime, image or mounts; restart preserves them.
+These commands never manage other models, Arena or Isaac containers.
+EOF
+    ;;
+  *) echo "Unknown model command: $verb" >&2; exit 2 ;;
+esac

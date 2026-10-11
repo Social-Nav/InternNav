@@ -15,6 +15,7 @@ import rclpy
 import requests
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry
+from rosgraph_msgs.msg import Clock
 from PIL import Image as PIL_Image
 from PIL import ImageDraw, ImageFont
 from sensor_msgs.msg import CameraInfo, Image
@@ -30,6 +31,24 @@ from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from thread_utils import ReadWriteLock
+
+
+class EpochImageSynchronizer(ApproximateTimeSynchronizer):
+    """Reject samples still queued in DDS from before a simulation rewind."""
+    def __init__(self, filters, owner):
+        self.owner = owner
+        super().__init__(filters, 1, 0.1)
+
+    def add(self, msg, *args, **kwargs):
+        stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        clock = self.owner.last_clock_ns
+        if clock is not None and stamp > clock + 100_000_000:
+            return
+        return super().add(msg, *args, **kwargs)
+
+
+class StaleEpisodeResult(RuntimeError):
+    """A request or solver result belongs to an expired client epoch."""
 
 
 class ControlMode(Enum):
@@ -195,22 +214,26 @@ def dual_sys_eval(
     look_down=False,
     timeout=100,
     planning_trace_context=None,
+    expected_epoch=None,
 ):
     global policy_init, http_idx, first_running_time
-    data = {
-        "reset": policy_init,
-        "idx": http_idx,
-        "request_id": http_idx + 1,
-        "instruction": instruction,
-        "pose": pose,
-        "camera_pose": camera_pose,
-        "intrinsic": intrinsic,
-        "look_down": bool(look_down),
-        "client": "internnav_realworld_ros2_http_client",
-    }
-    json_data = json.dumps(data)
+    with manager.runtime_lock:
+        if expected_epoch is not None and expected_epoch != manager.runtime_epoch:
+            raise StaleEpisodeResult('request epoch expired')
+        data = {
+            "reset": policy_init,
+            "idx": http_idx,
+            "request_id": http_idx + 1,
+            "instruction": instruction,
+            "pose": pose,
+            "camera_pose": camera_pose,
+            "intrinsic": intrinsic,
+            "look_down": bool(look_down),
+            "client": "internnav_realworld_ros2_http_client",
+        }
+        json_data = json.dumps(data)
 
-    policy_init = False
+        policy_init = False
     files = {
         'image': ('rgb_image', image_bytes, 'image/jpeg'),
         'depth': ('depth_image', depth_bytes, 'image/png'),
@@ -227,10 +250,13 @@ def dual_sys_eval(
     response = requests.post(url, files=files, data={'json': json_data}, timeout=timeout)
     response.raise_for_status()
     print(f"response {response.text}")
-    http_idx += 1
-    if http_idx == 0:
-        first_running_time = time.time()
-    print(f"idx: {http_idx} after http {time.time() - start}")
+    with manager.runtime_lock:
+        if expected_epoch is not None and expected_epoch != manager.runtime_epoch:
+            raise StaleEpisodeResult('HTTP response epoch expired')
+        http_idx += 1
+        if http_idx == 0:
+            first_running_time = time.time()
+        print(f"idx: {http_idx} after http {time.time() - start}")
 
     return json.loads(response.text)
 
@@ -270,18 +296,24 @@ def control_thread():
             time.sleep(0.1)
             continue
 
-        if current_control_mode == ControlMode.MPC_Mode:
+        with manager.runtime_lock:
+            control_epoch = manager.runtime_epoch
+            control_mode = current_control_mode
+            local_mpc = mpc
+        if control_mode == ControlMode.MPC_Mode:
             odom_rw_lock.acquire_read()
             odom = manager.odom.copy() if manager.odom else None
             odom_rw_lock.release_read()
-            if mpc is not None and manager is not None and odom is not None:
-                local_mpc = mpc
+            if local_mpc is not None and odom is not None:
                 opt_u_controls, opt_x_states = local_mpc.solve(np.array(odom))
                 v, w = opt_u_controls[0, 0], opt_u_controls[0, 1]
 
-                desired_v, desired_w = v, w
-                manager.move(v, 0.0, w)
-        elif current_control_mode == ControlMode.PID_Mode:
+                with manager.runtime_lock:
+                    if control_epoch != manager.runtime_epoch or not manager.episode_started:
+                        continue
+                    desired_v, desired_w = v, w
+                    manager.move(v, 0.0, w)
+        elif control_mode == ControlMode.PID_Mode:
             odom_rw_lock.acquire_read()
             odom = manager.odom.copy() if manager.odom else None
             odom_rw_lock.release_read()
@@ -293,8 +325,11 @@ def control_thread():
                 v, w, e_p, e_r = pid.solve(homo_odom, homo_goal, vel)
                 if v < 0.0:
                     v = 0.0
-                desired_v, desired_w = v, w
-                manager.move(v, 0.0, w)
+                with manager.runtime_lock:
+                    if control_epoch != manager.runtime_epoch or not manager.episode_started:
+                        continue
+                    desired_v, desired_w = v, w
+                    manager.move(v, 0.0, w)
 
         _write_trace(
             'control_tick',
@@ -690,29 +725,32 @@ def planning_thread():
         desired_time = max(float(planning_period_sec), 0.01)
         time.sleep(0.05)
 
-        if not manager.new_image_arrived:
-            time.sleep(0.01)
-            continue
-        manager.new_image_arrived = False
-        rgb_depth_rw_lock.acquire_read()
-        rgb_bytes = copy.deepcopy(manager.rgb_bytes)
-        depth_bytes = copy.deepcopy(manager.depth_bytes)
-        infer_rgb = copy.deepcopy(manager.rgb_image)
-        infer_depth = copy.deepcopy(manager.depth_image)
-        rgb_time = manager.rgb_time
-        rgb_depth_rw_lock.release_read()
-        odom_rw_lock.acquire_read()
-        min_diff = 1e10
-        # time_diff = 1e10
-        odom_infer = None
-        for odom in manager.odom_queue:
-            diff = abs(odom[0] - rgb_time)
-            if diff < min_diff:
-                min_diff = diff
-                odom_infer = copy.deepcopy(odom[1])
-                # time_diff = odom[0] - rgb_time
-        # odom_time = manager.odom_timestamp
-        odom_rw_lock.release_read()
+        # Snapshot the frame and its epoch atomically with lifecycle resets.
+        with manager.runtime_lock:
+            if not manager.new_image_arrived:
+                time.sleep(0.01)
+                continue
+            request_epoch = manager.runtime_epoch
+            manager.new_image_arrived = False
+            rgb_depth_rw_lock.acquire_read()
+            rgb_bytes = copy.deepcopy(manager.rgb_bytes)
+            depth_bytes = copy.deepcopy(manager.depth_bytes)
+            infer_rgb = copy.deepcopy(manager.rgb_image)
+            infer_depth = copy.deepcopy(manager.depth_image)
+            rgb_time = manager.rgb_time
+            rgb_depth_rw_lock.release_read()
+            odom_rw_lock.acquire_read()
+            min_diff = 1e10
+            # time_diff = 1e10
+            odom_infer = None
+            for odom in manager.odom_queue:
+                diff = abs(odom[0] - rgb_time)
+                if diff < min_diff:
+                    min_diff = diff
+                    odom_infer = copy.deepcopy(odom[1])
+                    # time_diff = odom[0] - rgb_time
+            # odom_time = manager.odom_timestamp
+            odom_rw_lock.release_read()
 
         missing = _readiness_missing(odom_infer, rgb_bytes, depth_bytes)
         if not missing:
@@ -753,6 +791,7 @@ def planning_thread():
                     camera_pose=camera_pose,
                     intrinsic=latest_intrinsic,
                     look_down=force_look_down,
+                    expected_epoch=request_epoch,
                     planning_trace_context={
                         'planning_period_sec': desired_time,
                         'odom': odom_infer,
@@ -775,136 +814,146 @@ def planning_thread():
                     if isinstance(debug, dict)
                     else None,
                 )
+            except StaleEpisodeResult:
+                _write_trace('stale_episode_response_discarded', epoch=request_epoch)
+                continue
             except Exception as exc:
                 print(f"skip planning after HTTP inference error: {exc!r}")
-                _publish_status('exception', error=repr(exc))
-                _stop_robot('http_inference_error')
+                with manager.runtime_lock:
+                    if request_epoch != manager.runtime_epoch:
+                        continue
+                    _publish_status('exception', error=repr(exc))
+                    _stop_robot('http_inference_error')
                 time.sleep(0.5)
                 continue
 
-            manager.publish_model_output(response)
-
-            if (
-                isinstance(response, dict)
-                and str(response.get('status', '') or '') == 'internvla_realworld_http_error'
-            ):
-                print('official InternNav server returned a safe zero-action error; keeping the episode active')
-                _publish_status(
-                    'adapter_exception',
-                    terminal=False,
-                    error=(response.get('debug') or {}).get('error'),
-                    raw_response=response,
-                )
-                _stop_robot('internnav_server_error')
-                time.sleep(0.1)
-                continue
-
-            global current_control_mode
-            traj_len = 0.0
-            if 'trajectory' in response or 'output_trajectory' in response:
-                trajectory = response.get('output_trajectory', response.get('trajectory'))
-                if not trajectory or len(trajectory) <= 3:
-                    print(f"skip invalid/short trajectory response: {trajectory}")
-                    _publish_status('invalid_or_short_trajectory', trajectory=trajectory, raw_response=response)
-                    _stop_robot('invalid_or_short_trajectory')
-                    time.sleep(0.1)
+            with manager.runtime_lock:
+                if request_epoch != manager.runtime_epoch:
+                    _write_trace('stale_episode_response_discarded', epoch=request_epoch)
                     continue
-                trajs_in_world = []
-                odom = odom_infer
-                traj_len = np.linalg.norm(trajectory[-1][:2])
-                print(f"traj len {traj_len}")
-                for i, traj in enumerate(trajectory):
-                    if i < 3:
-                        continue
-                    x_, y_, yaw_ = odom[0], odom[1], odom[2]
+                manager.publish_model_output(response)
 
-                    w_T_b = np.array(
-                        [
-                            [np.cos(yaw_), -np.sin(yaw_), 0, x_],
-                            [np.sin(yaw_), np.cos(yaw_), 0, y_],
-                            [0.0, 0.0, 1.0, 0],
-                            [0.0, 0.0, 0.0, 1.0],
-                        ]
-                    )
-                    w_P = (w_T_b @ (np.array([traj[0], traj[1], 0.0, 1.0])).T)[:2]
-                    trajs_in_world.append(w_P)
-                trajs_in_world = np.array(trajs_in_world)
-                print(f"{time.time()} update traj")
-
-                manager.last_trajs_in_world = trajs_in_world
-                mpc_rw_lock.acquire_write()
-                global mpc
-                if mpc is None:
-                    mpc = Mpc_controller(
-                        np.array(trajs_in_world),
-                        desired_v=mpc_reference_velocity,
-                        v_max=mpc_max_linear_velocity,
-                        w_max=mpc_max_angular_velocity,
-                    )
-                else:
-                    mpc.update_ref_traj(np.array(trajs_in_world))
-                manager.request_cnt += 1
-                mpc_rw_lock.release_write()
-                current_control_mode = ControlMode.MPC_Mode
-                _publish_debug_overlay(
-                    response,
-                    odom_infer=odom_infer,
-                    rgb_image=infer_rgb,
-                    trajectory=trajectory,
-                    mode='trajectory',
-                )
-                _publish_status(
-                    'trajectory',
-                    trajectory_len=len(trajectory),
-                    trajectory_endpoint=trajectory[-1],
-                    trajectory_norm=traj_len,
-                )
-            elif 'discrete_action' in response:
-                actions = response['discrete_action']
-                if actions == [0] or actions == 0:
-                    print('official InternNav client received STOP/no-action; publishing zero velocity')
-                    _publish_debug_overlay(
-                        response,
-                        odom_infer=odom_infer,
-                        rgb_image=infer_rgb,
-                        trajectory=None,
-                        mode='stop',
-                    )
-                    terminal_model_stop = _is_terminal_model_stop_response(response)
+                if (
+                    isinstance(response, dict)
+                    and str(response.get('status', '') or '') == 'internvla_realworld_http_error'
+                ):
+                    print('official InternNav server returned a safe zero-action error; keeping the episode active')
                     _publish_status(
-                        'stop' if terminal_model_stop else 'nonterminal_zero_action',
-                        terminal=terminal_model_stop,
-                        termination_reason='model_stop' if terminal_model_stop else None,
-                        discrete_action=actions,
+                        'adapter_exception',
+                        terminal=False,
+                        error=(response.get('debug') or {}).get('error'),
                         raw_response=response,
                     )
-                    _stop_robot('internnav_stop')
-                    if terminal_model_stop:
-                        # Match VLN-CE semantics: symbolic STOP terminates the
-                        # environment episode. Arena consumes the latched status
-                        # and records whether the final pose was actually a task
-                        # success; do not keep asking the model after STOP.
-                        manager.episode_started = False
-                elif actions != [5] and actions != [9]:
-                    manager.incremental_change_goal(actions)
-                    current_control_mode = ControlMode.PID_Mode
+                    _stop_robot('internnav_server_error')
+                    time.sleep(0.1)
+                    continue
+
+                global current_control_mode
+                traj_len = 0.0
+                if 'trajectory' in response or 'output_trajectory' in response:
+                    trajectory = response.get('output_trajectory', response.get('trajectory'))
+                    if not trajectory or len(trajectory) <= 3:
+                        print(f"skip invalid/short trajectory response: {trajectory}")
+                        _publish_status('invalid_or_short_trajectory', trajectory=trajectory, raw_response=response)
+                        _stop_robot('invalid_or_short_trajectory')
+                        time.sleep(0.1)
+                        continue
+                    trajs_in_world = []
+                    odom = odom_infer
+                    traj_len = np.linalg.norm(trajectory[-1][:2])
+                    print(f"traj len {traj_len}")
+                    for i, traj in enumerate(trajectory):
+                        if i < 3:
+                            continue
+                        x_, y_, yaw_ = odom[0], odom[1], odom[2]
+
+                        w_T_b = np.array(
+                            [
+                                [np.cos(yaw_), -np.sin(yaw_), 0, x_],
+                                [np.sin(yaw_), np.cos(yaw_), 0, y_],
+                                [0.0, 0.0, 1.0, 0],
+                                [0.0, 0.0, 0.0, 1.0],
+                            ]
+                        )
+                        w_P = (w_T_b @ (np.array([traj[0], traj[1], 0.0, 1.0])).T)[:2]
+                        trajs_in_world.append(w_P)
+                    trajs_in_world = np.array(trajs_in_world)
+                    print(f"{time.time()} update traj")
+
+                    manager.last_trajs_in_world = trajs_in_world
+                    mpc_rw_lock.acquire_write()
+                    global mpc
+                    if mpc is None:
+                        mpc = Mpc_controller(
+                            np.array(trajs_in_world),
+                            desired_v=mpc_reference_velocity,
+                            v_max=mpc_max_linear_velocity,
+                            w_max=mpc_max_angular_velocity,
+                        )
+                    else:
+                        mpc.update_ref_traj(np.array(trajs_in_world))
+                    manager.request_cnt += 1
+                    mpc_rw_lock.release_write()
+                    current_control_mode = ControlMode.MPC_Mode
+                    _publish_debug_overlay(
+                        response,
+                        odom_infer=odom_infer,
+                        rgb_image=infer_rgb,
+                        trajectory=trajectory,
+                        mode='trajectory',
+                    )
+                    _publish_status(
+                        'trajectory',
+                        trajectory_len=len(trajectory),
+                        trajectory_endpoint=trajectory[-1],
+                        trajectory_norm=traj_len,
+                    )
+                elif 'discrete_action' in response:
+                    actions = response['discrete_action']
+                    if actions == [0] or actions == 0:
+                        print('official InternNav client received STOP/no-action; publishing zero velocity')
+                        _publish_debug_overlay(
+                            response,
+                            odom_infer=odom_infer,
+                            rgb_image=infer_rgb,
+                            trajectory=None,
+                            mode='stop',
+                        )
+                        terminal_model_stop = _is_terminal_model_stop_response(response)
+                        _publish_status(
+                            'stop' if terminal_model_stop else 'nonterminal_zero_action',
+                            terminal=terminal_model_stop,
+                            termination_reason='model_stop' if terminal_model_stop else None,
+                            discrete_action=actions,
+                            raw_response=response,
+                        )
+                        _stop_robot('internnav_stop')
+                        if terminal_model_stop:
+                            # Match VLN-CE semantics: symbolic STOP terminates the
+                            # environment episode. Arena consumes the latched status
+                            # and records whether the final pose was actually a task
+                            # success; do not keep asking the model after STOP.
+                            manager.episode_started = False
+                    elif actions != [5] and actions != [9]:
+                        manager.incremental_change_goal(actions)
+                        current_control_mode = ControlMode.PID_Mode
+                        _publish_debug_overlay(
+                            response,
+                            odom_infer=odom_infer,
+                            rgb_image=infer_rgb,
+                            trajectory=None,
+                            mode='discrete_action',
+                        )
+                        _publish_status('discrete_action', discrete_action=actions)
+                else:
                     _publish_debug_overlay(
                         response,
                         odom_infer=odom_infer,
                         rgb_image=infer_rgb,
                         trajectory=None,
-                        mode='discrete_action',
+                        mode='unknown_response',
                     )
-                    _publish_status('discrete_action', discrete_action=actions)
-            else:
-                _publish_debug_overlay(
-                    response,
-                    odom_infer=odom_infer,
-                    rgb_image=infer_rgb,
-                    trajectory=None,
-                    mode='unknown_response',
-                )
-                _publish_status('unknown_response', raw_response=response)
+                    _publish_status('unknown_response', raw_response=response)
         else:
             now = time.time()
             if now - last_readiness_log_time > 2.0:
@@ -919,13 +968,18 @@ def planning_thread():
 class Go2Manager(Node):
     def __init__(self, args):
         super().__init__('go2_manager')
+        self.runtime_lock = threading.RLock()
+        self.runtime_epoch = 0
+        self.last_clock_ns = None
+        self.last_rgb_time = 0.0
 
         sensor_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10)
         rgb_down_sub = Subscriber(self, Image, args.rgb_topic, qos_profile=sensor_qos)
         depth_down_sub = Subscriber(self, Image, args.depth_topic, qos_profile=sensor_qos)
 
-        self.syncronizer = ApproximateTimeSynchronizer([rgb_down_sub, depth_down_sub], 1, 0.1)
+        self.syncronizer = EpochImageSynchronizer([rgb_down_sub, depth_down_sub], self)
         self.syncronizer.registerCallback(self.rgb_depth_down_callback)
+        self.clock_sub = self.create_subscription(Clock, '/clock', self.clock_callback, sensor_qos)
         self.odom_sub = self.create_subscription(Odometry, args.odom_topic, self.odom_callback, sensor_qos)
         instruction_qos = QoSProfile(depth=1)
         instruction_qos.reliability = ReliabilityPolicy.RELIABLE
@@ -1039,39 +1093,55 @@ class Go2Manager(Node):
             visualization_rate_hz=self.visualization_rate_hz,
         )
 
+    def clock_callback(self, msg):
+        stamp = msg.clock.sec * 1_000_000_000 + msg.clock.nanosec
+        previous, self.last_clock_ns = self.last_clock_ns, stamp
+        if previous is not None and stamp < previous:
+            self.episode_started = False
+            self.eval_ready_episode = None
+            self.reset_runtime_state('clock_rewind')
+
     def reset_runtime_state(self, reason):
-        _reset_policy_state(reason)
-        rgb_depth_rw_lock.acquire_write()
-        try:
-            self.rgb_image = None
-            self.rgb_bytes = None
-            self.depth_image = None
-            self.depth_bytes = None
-            self.rgb_forward_image = None
-            self.rgb_forward_bytes = None
-            self.new_image_arrived = False
-            self.new_vis_image_arrived = False
-            self.rgb_time = 0.0
-        finally:
-            rgb_depth_rw_lock.release_write()
-        odom_rw_lock.acquire_write()
-        try:
-            self.odom = None
-            self.odom_queue.clear()
-            self.odom_timestamp = 0.0
-            self.linear_vel = 0.0
-            self.angular_vel = 0.0
-            self.homo_odom = None
-            self.homo_goal = None
-            self.vel = None
-        finally:
-            odom_rw_lock.release_write()
-        self.request_cnt = 0
-        self.odom_cnt = 0
-        self.last_s2_step = -1
-        self.last_trajs_in_world = None
-        self.last_all_trajs_in_world = None
-        self.stop_motion(reason)
+        with self.runtime_lock:
+            self.runtime_epoch += 1
+            # message_filters holds this same lock while pairing/calling back.
+            # Clear the queues before the image cache, so no old pair survives.
+            with self.syncronizer.lock:
+                for queue in self.syncronizer.queues:
+                    queue.clear()
+            self.last_rgb_time = self.last_depth_time = 0.0
+            _reset_policy_state(reason)
+            rgb_depth_rw_lock.acquire_write()
+            try:
+                self.rgb_image = None
+                self.rgb_bytes = None
+                self.depth_image = None
+                self.depth_bytes = None
+                self.rgb_forward_image = None
+                self.rgb_forward_bytes = None
+                self.new_image_arrived = False
+                self.new_vis_image_arrived = False
+                self.rgb_time = self.depth_time = 0.0
+            finally:
+                rgb_depth_rw_lock.release_write()
+            odom_rw_lock.acquire_write()
+            try:
+                self.odom = None
+                self.odom_queue.clear()
+                self.odom_timestamp = 0.0
+                self.linear_vel = 0.0
+                self.angular_vel = 0.0
+                self.homo_odom = None
+                self.homo_goal = None
+                self.vel = None
+            finally:
+                odom_rw_lock.release_write()
+            self.request_cnt = 0
+            self.odom_cnt = 0
+            self.last_s2_step = -1
+            self.last_trajs_in_world = None
+            self.last_all_trajs_in_world = None
+            self.stop_motion(reason)
 
     def stop_motion(self, reason='stop'):
         self.homo_goal = self.homo_odom.copy() if self.homo_odom is not None else None

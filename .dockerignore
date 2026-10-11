@@ -1,0 +1,15 @@
+.git
+.venv
+__pycache__
+**/__pycache__
+models
+checkpoints
+output
+logs
+.cache
+.env
+.env.*
+.vscode
+*.safetensors
+*.pth
+*.mp4

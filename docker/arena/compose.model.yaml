@@ -1,0 +1,68 @@
+services:
+  model:
+    image: ${INTERNNAV_MODEL_IMAGE:-internnav-arena-model:py312-cu124}
+    container_name: ${INTERNNAV_MODEL_CONTAINER:-internnav-arena-model}
+    entrypoint: ["/bin/bash", "/workspace/InternNav/docker/arena/model-entrypoint.sh"]
+    command:
+      - --host
+      - ${INTERNNAV_MODEL_HOST:-127.0.0.1}
+      - --port
+      - ${INTERNNAV_MODEL_PORT:-5801}
+      - --model_path
+      - /models/InternVLA-N1-DualVLN
+      - --output_dir
+      - /outputs/model
+    working_dir: /workspace/InternNav
+    user: "${INTERNNAV_HOST_UID:-1000}:${INTERNNAV_HOST_GID:-1000}"
+    network_mode: host
+    gpus: all
+    shm_size: 4gb
+    read_only: true
+    tmpfs:
+      - /tmp:rw,mode=1777
+    init: true
+    stop_grace_period: 30s
+    restart: "no"
+    environment:
+      PYTHONPATH: /workspace/InternNav
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      CUDA_VISIBLE_DEVICES: ${INTERNNAV_CUDA_VISIBLE_DEVICES:-0}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      INTERNNAV_STRICT_DEVICE: "1"
+      ARENA_INTERNNAV_SAVE_ROOT: /outputs/model
+      INTERNNAV_DEPTH_ANYTHING_CKPT: /models/depth-anything-v2-metric-hypersim-small/depth_anything_v2_metric_hypersim_vits.pth
+      HF_HOME: /outputs/cache/huggingface
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      UV_CACHE_DIR: /outputs/cache/uv
+      XDG_CACHE_HOME: /tmp/cache
+      TRITON_CACHE_DIR: /tmp/triton
+      MPLCONFIGDIR: /tmp/matplotlib
+      MODEL_HEALTH_HOST: ${INTERNNAV_MODEL_HOST:-127.0.0.1}
+      MODEL_HEALTH_PORT: ${INTERNNAV_MODEL_PORT:-5801}
+    volumes:
+      - type: bind
+        source: ${INTERNNAV_ARENA_REPO:?Use scripts/internnav-arena model}
+        target: /workspace/InternNav
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${INTERNNAV_MODEL_DIR:?Set INTERNNAV_MODEL_DIR}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${INTERNNAV_ARENA_OUTPUT_DIR:?Use scripts/internnav-arena model}
+        target: /outputs
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "/opt/internnav_venv/bin/python", "-c", "import json,os,urllib.request; h=os.environ['MODEL_HEALTH_HOST']; h='127.0.0.1' if h in ('0.0.0.0','::') else h; r=json.load(urllib.request.urlopen('http://'+h+':'+os.environ['MODEL_HEALTH_PORT']+'/health',timeout=3)); assert r.get('status')=='ready' and r.get('service')=='internvla_n1_realworld_http'"]
+      interval: 5s
+      timeout: 5s
+      start_period: 300s
+      retries: 3

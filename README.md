@@ -301,3 +301,9 @@ Other datasets like VLN-CE inherit their own distribution licenses.
 - [VLN-CE](https://github.com/jacobkrantz/VLN-CE): Vision-and-Language Navigation in Continuous Environments based on Habitat.
 - [Qwen2.5-VL](https://github.com/QwenLM/Qwen2.5-VL): The pretrained vision-language foundation model.
 - [LeRobot](https://github.com/huggingface/lerobot): The data format used in this project largely follows the conventions of LeRobot.
+
+## Arena FollowPath integration
+
+For the current external HTTP model service and native Nav2 FollowPath client, see
+[the Arena integration guide](docs/ARENA.md). Model serving and client startup live
+in this repository; no model source staging in the Arena workspace is required.

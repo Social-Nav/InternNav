@@ -152,3 +152,11 @@ checkpoints
 internnav/model/basemodel/LongCLIP/
 .gradio/
 result/
+
+# External Arena client and model artifacts
+/output/arena/
+
+# Local standalone weights and credentials
+/models/
+.env.*
+!.env.*.example

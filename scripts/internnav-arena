@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# External native FollowPath client. Manages only the container it starts.
+set -euo pipefail
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+image=${INTERNNAV_ARENA_IMAGE:-internnav-arena-client:jazzy}
+output=${INTERNNAV_ARENA_OUTPUT_DIR:-${repo}/output/arena}
+verb=${1:-help}
+if (($#)); then shift; fi
+
+case "$verb" in
+  build)
+    exec docker build --network host -f "$repo/docker/arena/Dockerfile" \
+      --build-arg "BASE_IMAGE=${INTERNNAV_ARENA_BASE_IMAGE:-arena:dev}" \
+      --build-arg "HTTP_PROXY=${HTTP_PROXY:-}" \
+      --build-arg "HTTPS_PROXY=${HTTPS_PROXY:-}" \
+      --build-arg "NO_PROXY=${NO_PROXY:-}" -t "$image" "$repo"
+    ;;
+  model)
+    exec "$repo/scripts/internnav-arena-model" "$@"
+    ;;
+  doctor|client|test)
+    docker image inspect "$image" >/dev/null || {
+      echo 'Build the client image first: scripts/internnav-arena build' >&2; exit 2;
+    }
+    extra_mounts=()
+    run_rpp=0
+    if [[ "$verb" == test && "${INTERNNAV_RUN_RPP_TESTS:-0}" == 1 ]]; then
+      domain=${ROS_DOMAIN_ID:-1}
+      if ! [[ "$domain" =~ ^[0-9]+$ ]] || ((10#$domain < 70 || 10#$domain > 232)); then
+        echo 'Real RPP tests require an isolated ROS_DOMAIN_ID between 70 and 232.' >&2
+        exit 2
+      fi
+      arena_workspace=${INTERNNAV_ARENA_WORKSPACE:-/home/kaizhen/arena_ws}
+      [[ -f "$arena_workspace/install/setup.bash" ]] || {
+        echo "Missing Arena installation: $arena_workspace/install/setup.bash" >&2; exit 2;
+      }
+      arena_workspace=$(cd "$arena_workspace" && pwd)
+      extra_mounts=(-v "$arena_workspace:/opt/arena_ws:ro")
+      run_rpp=1
+    fi
+    mkdir -p "$output"
+    output=$(cd "$output" && pwd)
+    cid_dir=$(mktemp -d)
+    cleanup() {
+      if [[ -s "$cid_dir/id" ]]; then
+        docker stop --signal SIGINT --timeout 15 "$(cat "$cid_dir/id")" >/dev/null 2>&1 || true
+      fi
+      rm -rf "$cid_dir"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    argv=(-m integrations.arena.client --trace-dir /outputs "$@")
+    if [[ "$verb" == doctor ]]; then
+      argv=(-m integrations.arena.doctor "$@")
+    elif [[ "$verb" == test ]]; then
+      argv=(-m pytest -p no:cacheprovider tests/arena "$@")
+    fi
+    docker run --rm --init --cidfile "$cid_dir/id" --network host --read-only \
+      --tmpfs /tmp:rw,mode=1777 --shm-size 256m \
+      --user "$(id -u):$(id -g)" --stop-signal SIGINT --stop-timeout 15 \
+      -e "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-1}" \
+      -e "RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}" \
+      -e "FASTDDS_BUILTIN_TRANSPORTS=${FASTDDS_BUILTIN_TRANSPORTS:-UDPv4}" \
+      -e "ROS_LOCALHOST_ONLY=${ROS_LOCALHOST_ONLY:-0}" \
+      -e "ROS_AUTOMATIC_DISCOVERY_RANGE=${ROS_AUTOMATIC_DISCOVERY_RANGE:-SUBNET}" \
+      -e "ARENA_ROBOT_NAMESPACE=${ARENA_ROBOT_NAMESPACE:-/task_generator_node/Ai2_Bot2}" \
+      -e "ARENA_TASK_NAMESPACE=${ARENA_TASK_NAMESPACE:-/task_generator_node}" \
+      -e "INTERNNAV_RUN_RPP_TESTS=$run_rpp" \
+      -v "$repo:/workspace/InternNav:ro" -v "$output:/outputs:rw" \
+      "${extra_mounts[@]}" "$image" "${argv[@]}" &
+    child=$!
+    wait "$child"
+    ;;
+  help|-h|--help)
+    cat <<'EOF'
+Usage: scripts/internnav-arena {build|doctor|client|test|model} [options]
+  build   Build a CPU-only ROS Jazzy client image; model dependencies are unchanged.
+  doctor  Check dependencies and HTTP /health without model inference.
+  client  Run in the foreground; Ctrl-C cancels goals and stops this container.
+  test    Run tests/arena; real RPP tests require an isolated domain and Arena install.
+  model   Manage only this repository's model service: build/download/start/stop/restart/logs/status.
+Client/doctor: --server-url http://127.0.0.1:5801; client --help lists all options.
+Environment: INTERNNAV_ARENA_IMAGE, INTERNNAV_ARENA_BASE_IMAGE, INTERNNAV_ARENA_OUTPUT_DIR,
+  ARENA_ROBOT_NAMESPACE, ARENA_TASK_NAMESPACE, and ROS discovery settings.
+Real RPP: ROS_DOMAIN_ID=97 INTERNNAV_RUN_RPP_TESTS=1 scripts/internnav-arena test -q
+  INTERNNAV_ARENA_WORKSPACE defaults to /home/kaizhen/arena_ws (mounted read-only).
+The client never starts/stops model or simulation services; use the explicit model command.
+EOF
+    ;;
+  *) echo "Unknown command: $verb" >&2; exit 2 ;;
+esac
