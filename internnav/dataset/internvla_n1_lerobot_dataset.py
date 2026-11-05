@@ -18,6 +18,13 @@ from torchcodec.decoders import VideoDecoder
 from transformers.image_utils import to_numpy_array
 
 from .rope2d import get_rope_index_2, get_rope_index_25
+from .trajectory_utils import (
+    TRAJ_ARC_INTERVAL,
+    clip_or_pad,
+    interpolate_and_resample_trajectory,
+    resample_trajectory_arclength,
+    select_trajectory_frame_offsets,
+)
 from .vlln_lerobot_dataset import VLLNDataset
 
 # Define placeholders for dataset paths
@@ -576,52 +583,6 @@ class LazySupervisedDataset(Dataset):
         return data_dict
 
 
-# Arc length between consecutive System1 trajectory labels, in metres. The
-# supervised window spans predict_step_num * this (32 * 0.1 = 3.2 m).
-TRAJ_ARC_INTERVAL = 0.1
-
-
-def interpolate_and_resample_trajectory(
-    absolute_trajectories, predict_step_num=None, interval=TRAJ_ARC_INTERVAL
-):
-    """Build System1 trajectory labels by subsampling logged poses.
-
-    Two departures from upstream, both forced by ~30 FPS capture:
-      - No `steps_sq > 0.05` mask. It keeps only steps over 0.2236 m, which
-        drops every frame of a 0.016 m/frame capture; the trajectory would
-        collapse to its origin and train "stand still" at a low loss.
-      - No cubic spline. Logged poses are already finer than the label spacing.
-
-    Like upstream, spacing is measured on xy only: rotation in place does not
-    advance the ruler, so those frames are stepped over.
-
-    Output contract unchanged: (predict_step_num, 3) of [dx, dy, dyaw],
-    increments not positions, xy scaled by 4, referenced to the start frame.
-
-    Args:
-        absolute_trajectories: (n, 3) [x, y, yaw] from
-            get_trajectory_relative_to_frame.
-        predict_step_num: rows to emit; the model's output width.
-        interval: metres of arc between labels.
-
-    Returns:
-        (predict_step_num+1, 3) absolute poses and (predict_step_num, 3) increments.
-    """
-    traj = np.asarray(absolute_trajectories, dtype=np.float64)
-    if traj.ndim != 2 or traj.shape[1] < 3:
-        raise ValueError(f"expected (n, 3) [x, y, yaw], got {traj.shape}")
-
-    traj = np.concatenate([[[0.0, 0.0, 0.0]], traj[1:]], axis=0)  # relative to start
-
-    resampled_trajectories = subsample_trajectory_arclength_capped(
-        traj, sample_length=predict_step_num + 1, interval=interval
-    )
-    resampled_relative_poses = xy_to_delta_xyt(resampled_trajectories)
-    resampled_relative_poses[:, 0:2] *= 4  # norm
-
-    return resampled_trajectories, resampled_relative_poses
-
-
 def get_trajectory_relative_to_frame(extrinsics, camera_deg=0):
     """
     Calculate trajectory poses (x, y, yaw) relative to a reference frame
@@ -682,75 +643,13 @@ def get_trajectory_relative_to_frame(extrinsics, camera_deg=0):
 
 
 def subsample_trajectory_arclength_capped(points, sample_length=33, interval=TRAJ_ARC_INTERVAL):
-    """Pick `sample_length` logged poses spaced `interval` metres apart in xy.
+    """Backward-compatible name for the frame-rate independent resampler.
 
-    Subsampling, not interpolation: every row returned is a real logged pose,
-    the one whose cumulative arc length sits nearest k * interval.
-
-    The ruler is absolute -- target k is at k * interval, never rescaled to the
-    path's own length -- so a step always means the same distance. A path
-    shorter than (sample_length - 1) * interval ends in repeats of its last
-    pose, as the interpolating version also clamped.
-
-    Args:
-        points: (n, 2) [x, y] or (n, 3) [x, y, yaw]. Extra columns ride along.
-        sample_length: rows to return, predict_step_num + 1.
-        interval: metres of arc between consecutive returned poses.
-
-    Returns:
-        (sample_length, points.shape[1]) of selected poses.
+    The old implementation snapped every target to a logged pose.  Keep the
+    public helper available for downstream scripts, while using linear
+    arc-length interpolation for the new dataset path.
     """
-    points = np.asarray(points, dtype=np.float64)
-    width = points.shape[1] if points.ndim == 2 else 2
-    if len(points) == 0:
-        return np.zeros((sample_length, width))
-    if len(points) == 1:
-        return np.tile(points[0], (sample_length, 1))
-
-    seg = np.sqrt((np.diff(points[:, :2], axis=0) ** 2).sum(axis=1))
-    cum = np.concatenate([[0.0], np.cumsum(seg)])
-
-    targets = np.minimum(np.arange(sample_length, dtype=np.float64) * interval, cum[-1])
-
-    idx = np.searchsorted(cum, targets, side="left")
-    idx = np.clip(idx, 0, len(points) - 1)
-    prev = np.clip(idx - 1, 0, len(points) - 1)
-    idx = np.where(np.abs(cum[prev] - targets) <= np.abs(cum[idx] - targets), prev, idx)
-    idx[0] = 0
-
-    return points[idx]
-
-
-def xy_to_delta_xyt(poses):
-    """Absolute poses -> per-step increments [dx, dy, dyaw].
-
-    Heading comes from arctan2(dy, dx), matching the convention the pretrained
-    System 1 was trained under. Row 0 holds the first segment's absolute bearing
-    rather than an increment. A yaw column, if present, is ignored.
-
-    Args:
-        poses: (N, 2) [x, y] or (N, 3) [x, y, yaw]; only xy is read.
-
-    Returns:
-        (N-1, 3) increments; dx, dy unscaled (caller applies the norm).
-    """
-    poses = np.asarray(poses, dtype=np.float64)
-    vectors = np.diff(poses[:, :2], axis=0)  # [N-1, 2]
-
-    yaw = np.arctan2(vectors[:, 1], vectors[:, 0])
-    delta_yaw = (np.diff(yaw) + np.pi) % (2 * np.pi) - np.pi  # wrap to [-pi, pi]
-    delta_yaw = np.concatenate([[yaw[0]], delta_yaw])
-
-    return np.concatenate([vectors, delta_yaw[:, None]], axis=1)
-
-
-def clip_or_pad(arr, fixed_len):
-    T, D = arr.shape
-    if T >= fixed_len:
-        return arr[:fixed_len]
-    else:
-        pad = np.zeros((fixed_len - T, D), dtype=arr.dtype)
-        return np.concatenate([arr, pad], axis=0)
+    return resample_trajectory_arclength(points, sample_length=sample_length, interval=interval)
 
 
 def get_annotations_from_lerobot_data(data_path, setting):
@@ -786,15 +685,20 @@ def get_annotations_from_lerobot_data(data_path, setting):
             goal_key = f"goal.{setting}"
             relative_goal_frame_id_key = f"relative_goal_frame_id.{setting}"
 
-            if pose_key in df.columns and goal_key in df.columns and relative_goal_frame_id_key in df.columns:
-                ep_poses = df[pose_key].apply(lambda x: x.tolist()).tolist()
-                ep_pixel_goals = [
-                    [df[relative_goal_frame_id_key][idx].tolist(), df[goal_key][idx].tolist()] for idx in range(len(df))
-                ]
-            else:
-                print(f"Warning: Missing data for setting {setting} in episode {ep_id}, filling with defaults.")
+            required_keys = (pose_key, goal_key, relative_goal_frame_id_key)
+            missing_keys = [key for key in required_keys if key not in df.columns]
+            if missing_keys:
+                raise ValueError(f"Missing columns {missing_keys} in episode {ep_id} for setting {setting}")
+
+            ep_poses = df[pose_key].apply(lambda x: x.tolist()).tolist()
+            ep_pixel_goals = [
+                [df[relative_goal_frame_id_key][idx].tolist(), df[goal_key][idx].tolist()]
+                for idx in range(len(df))
+            ]
 
             assert len(ep_actions) == ep_len, f"Action length mismatch in episode {ep_id}"
+            assert len(ep_poses) == ep_len, f"Pose length mismatch in episode {ep_id}"
+            assert len(ep_pixel_goals) == ep_len, f"Pixel-goal length mismatch in episode {ep_id}"
 
             for ep_instruction in ep_instructions:
                 episode = {
@@ -838,6 +742,8 @@ class NavPixelGoalDataset(Dataset):
             self.get_rope_index = get_rope_index_2
 
         self.sample_step = data_args.sample_step
+        if self.sample_step <= 0:
+            raise ValueError(f"sample_step must be positive, got {self.sample_step}")
         self.predict_step_num = data_args.predict_step_num
         self.pixel_goal_only = data_args.pixel_goal_only
         self.num_future_steps = data_args.num_future_steps
@@ -1076,12 +982,8 @@ class NavPixelGoalDataset(Dataset):
 
         if self.pixel_goal_only:
             goal_len = end_frame_id - start_frame_id - 1
-            interval = 2
-            frame_offsets = np.arange(0, goal_len, interval)
             max_len = 12
-            if len(frame_offsets) > max_len:
-                interval = int(np.ceil(goal_len / max_len))
-                frame_offsets = np.arange(0, goal_len, interval)
+            frame_offsets = select_trajectory_frame_offsets(goal_len, max_frames=max_len)
 
             for offset in frame_offsets:
                 frame_id = start_frame_id + int(offset)

@@ -86,6 +86,8 @@ class VLLNDataset(Dataset):
             self.get_rope_index = get_rope_index_2
 
         self.sample_step = data_args.sample_step
+        if self.sample_step <= 0:
+            raise ValueError(f"sample_step must be positive, got {self.sample_step}")
         self.pixel_goal_only = data_args.pixel_goal_only
         self.num_future_steps = data_args.num_future_steps
         self.max_dialog_turns = data_args.max_dialog_turns

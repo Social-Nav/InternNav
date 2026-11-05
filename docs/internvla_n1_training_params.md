@@ -13,11 +13,11 @@
 |---|---|---|
 | `vln_dataset_use` | — | `internvla_n1_lerobot_dataset.py` 中 `data_dict` 的 key 列表，逗号分隔。后缀 `%30` = 随机采样该组 30% 样本（`:941`） |
 | `iign_dataset_use` | — | 同上，但走 `VLLNDataset`（对话式 IIGN）。与 `vln_dataset_use` 可同时给，会 concat |
-| `sample_step` | 4 | 按 episode 顺序每隔几帧产生一个候选起点；只影响候选帧集合，不决定最终训练顺序。训练时 Trainer 再用 `RandomSampler` 全局打乱 |
+| `sample_step` | 4 | 按 episode 顺序每隔几帧产生一个候选起点；预采样后的数据使用 `1`。只影响候选帧集合，不决定最终训练顺序。训练时 Trainer 再用 `RandomSampler` 全局打乱 |
 | `num_history` | 8 | 从当前帧之前的 `[0, start_frame-1]` 中用 `linspace` 确定性均匀抽取的历史帧上限（不含当前帧）。直接影响每样本图像数和显存 |
 | `num_future_steps` | 4 | 仅用于无 pixel-goal 的 turn 候选：向前最多查看几帧收集非前进动作，遇到前进动作停止 |
 | `turn_sample_repeat` | 1 | Stage1 中每条 turn 样本的使用次数；0=移除，1=原始配比，>1=过采样。仅在 `pixel_goal_only=False` 时生效 |
-| `predict_step_num` | 32 | 轨迹重采样到的固定长度，System1 的输出维度（`:1124`）。Stage1/Stage2 必须一致 |
+| `predict_step_num` | 32 | 每条轨迹固定输出的增量数量；对应 `predict_step_num + 1` 个位置点和 System1 的输出维度（`:1124`）。Stage1/Stage2 必须一致；它不是原始视频帧数 |
 | `pixel_goal_only` | False | False 时额外加入 turn 样本和 5 倍复制的 stop 样本（`:938-940`）；True 只留 pixel-goal 样本 |
 | `data_augmentation` | True | 开启 ColorJitter/Posterize/Sharpness/Autocontrast（trainer `:134-147`），仅作用于 RGB 主观测 |
 | `resize_h` / `resize_w` | 384 | 上述 transform 末端的 Resize 尺寸。lookdown 图与深度图不走此变换 |
@@ -75,6 +75,19 @@ min(num_history, 当前帧之前的可用帧数)
 | Stage2 | 只读均匀选中的历史帧 | 读取 | 不读 | 读取当前俯视图，以及最终轨迹抽样时刻的俯视图和 depth |
 
 Stage2 不能删除历史主视角，因为冻结的 System2 仍使用历史观测生成 latent condition；可以删除的是未选中的历史帧和未进入最终轨迹抽样的未来帧。
+
+### 1.3 预采样数据集的索引约束
+
+如果离线压缩数据集，必须对 RGB、depth、pose、action、`goal.*` 和
+`relative_goal_frame_id.*` 使用同一套新 frame id。`relative_goal_frame_id`
+不能直接沿用原始 30fps 的帧数；它需要映射到压缩后目标终点对应的新帧。
+
+Stage2 的未来 RGB/depth 现在从目标区间均匀选择最多 12 个真实帧，覆盖区间首尾；
+如果目标区间不足 12 帧则全部使用，不再固定每隔 2 个数据帧读取。System1 的 pose label
+固定为 32 个增量、33 个位置点，目标间隔约为 0.1m；Stage2 的轨迹 label 针对 continuous 数据保留完整 pose，不使用 `origin/main` 的
+`steps_sq > 0.05` 过滤，也不使用 cubic spline；改为在累计 XY 弧长上每 `0.1m`
+做分段线性插值。路径不足 `3.2m` 时目标点被限制在末端 pose，后续增量自然为零；
+路径超过 `3.2m` 时只监督前 `3.2m`。
 
 ## 2. 模型结构
 

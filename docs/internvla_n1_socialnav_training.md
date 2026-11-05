@@ -435,12 +435,14 @@ System 1 模块 + `latent_queries`（prompt tuning，论文 §3.2）。
 | `vision_tower_lr` | 5e-6 | 不传 | visual 已冻结 |
 | `lr_scheduler_type` | `cosine` | `cosine_with_min_lr`（min 1e-5） | 扩散 loss 尾段别衰到 0 |
 | `per_device_train_batch_size` | 4 | **2** | 每样本额外带 ≤12 帧 224² RGB+depth |
-| `sample_step` | 30 | **10** | 窗口密一些，轨迹样本量够 |
+| `sample_step` | **1** | **1** | 预采样后的数据每个新 frame 都可作为候选起点 |
 | `num_train_epochs` | 4.0 | 3.0 | — |
 
-轨迹标签的间隔参数 `TRAJ_ARC_INTERVAL = 0.1`（米）在
-`internvla_n1_lerobot_dataset.py:581`，**不在 sh 里**。监督窗口长度 =
-`predict_step_num × TRAJ_ARC_INTERVAL` = 3.2 m。
+Stage2 从每个 pixel-goal 区间均匀选择最多 12 个真实视觉时刻；目标区间不足 12 帧时全部使用。
+每个视觉时刻都以自身 pose 为原点生成一条轨迹 label。轨迹标签的间隔参数
+`TRAJ_ARC_INTERVAL = 0.1`（米）在 `trajectory_utils.py` 中，**不在 sh 里**。
+`predict_step_num=32` 时固定生成 33 个位置点和 32 个 `[dx, dy, dyaw]` 增量，目标弧长为
+`0, 0.1, ..., 3.2m`；路径不足时重复末端 pose，路径超过时截断。
 
 ### 9.4 启动前校验
 
@@ -505,10 +507,9 @@ System 1 seeded from checkpoints/InternVLA-N1-DualVLN: 609 tensors loaded
 
 **③ 轨迹标签非零**
 
-30 fps 连续采集数据上最容易踩的坑：本仓库已删掉上游 `steps_sq > 0.05` 的过滤
-（那个阈值等价于要求单帧位移 > 0.2236 m，30 fps 下每一帧都会被丢掉，
-`filtered_traj` 塌回原点后被复制 33 份，训练在低 loss 上收敛到"原地不动"，
-全程不报错）。换新的采集数据后，dump 一个 batch 确认：
+30 fps 连续采集数据上最容易踩的坑是轨迹 label 退化。当前代码已删掉上游
+`steps_sq > 0.05` 过滤和 cubic spline，保留完整 pose 并使用累计弧长分段线性插值。
+换新的采集数据后，dump 一个 batch 确认：
 
 ```python
 print(batch["traj_poses"].shape, batch["traj_poses"].abs().sum())
