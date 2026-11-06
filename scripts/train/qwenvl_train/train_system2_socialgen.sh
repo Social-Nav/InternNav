@@ -34,7 +34,7 @@ vln_datasets=socialnav_132cm_30_30
 # 0 removes turn samples; values above 1 oversample turns.
 turn_sample_repeat=1
 
-run_name=InternVLA-N1-System2-SocialGen
+run_name=InternVLA-N1-System2-SocialGen # 记得改名 -10k
 output_dir=checkpoints/${run_name}
 
 torchrun --standalone --nnodes=1 --nproc_per_node=8 \
@@ -52,8 +52,8 @@ torchrun --standalone --nnodes=1 --nproc_per_node=8 \
     --data_augmentation True \
     --resize_h 384 \
     --resize_w 384 \
-    --sample_step 30 \
-    --num_future_steps 30 \
+    --sample_step 3 \
+    --num_future_steps 15 \
     --turn_sample_repeat ${turn_sample_repeat} \
     --predict_step_num 32 \
     --pixel_goal_only False \

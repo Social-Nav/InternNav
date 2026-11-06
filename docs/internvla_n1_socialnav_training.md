@@ -45,6 +45,8 @@ InternNav/                                    ← 所有命令的 CWD
 mkdir -p traj_data/social_gen
 ln -s /mnt/data/my_socialnav        traj_data/social_gen/grscenes
 ln -s /mnt/models/internvla_ckpts   checkpoints
+#实例
+ln -s /mnt/zhitaozhou/traj_data /home/zhitaozhou/InternNav/traj_data
 ```
 
 ### 目录命名的硬约束

@@ -46,7 +46,7 @@ vln_datasets=socialnav_132cm_30_30
 ## Stage 2a
 # run_name=InternVLA-N1-DualVLN-SocialGen
 ## Stage 2b
-run_name=InternVLA-N1-DualVLN-SocialGen
+run_name=InternVLA-N1-DualVLN-SocialGen-10k
 output_dir=checkpoints/${run_name}
 
 # Stage1 checkpoint. Must contain "internvla-n1-system2".
@@ -78,8 +78,8 @@ torchrun --standalone --nnodes=1 --nproc_per_node=8 \
     --data_augmentation True \
     --resize_h 384 \
     --resize_w 384 \
-    --sample_step 10 \
-    --num_future_steps 10 \
+    --sample_step 1 \
+    --num_future_steps 15 \
     --predict_step_num 32 \
     --pixel_goal_only True \
     --system1 ${system1} \
