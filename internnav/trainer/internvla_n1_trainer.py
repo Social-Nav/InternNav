@@ -21,6 +21,8 @@ import sys
 from pathlib import Path
 from typing import Dict
 
+# Import DeepSpeed first to avoid its circular import with Transformers models.
+import deepspeed  # noqa: F401
 import torch
 import transformers
 from torchvision.transforms import v2
