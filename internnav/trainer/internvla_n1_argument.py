@@ -15,6 +15,9 @@ class ModelArguments:
     n_query: int = field(default=4)
     # Dual-system checkpoint to seed System 1 from; unset means random init.
     system1_ckpt: Optional[str] = field(default=None)
+    action_representation: str = field(default="trajectory")
+    velocity_linear_scale: float = field(default=1.0)
+    velocity_angular_scale: float = field(default=1.0)
 
 
 @dataclass
@@ -31,6 +34,7 @@ class DataArguments:
     video_min_frame_pixels: int = field(default=4 * 28 * 28)
 
     vln_dataset_use: str = field(default="")
+    vln_data_path: Optional[str] = field(default=None)
     iign_dataset_use: str = field(default="")
     sample_step: int = field(default=4)
     num_history: Optional[int] = field(default=8)

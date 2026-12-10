@@ -79,6 +79,8 @@ class InternVLAN1ForCausalLM(Qwen2_5_VLForConditionalGeneration, InternVLAN1Meta
         traj_depths: Optional[torch.Tensor] = None,
         video_frame_num: Optional[torch.Tensor] = None,
         traj_poses: Optional[torch.Tensor] = None,
+        velocity_target: Optional[torch.Tensor] = None,
+        velocity_valid: Optional[torch.Tensor] = None,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
         r"""
             labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
@@ -220,7 +222,54 @@ class InternVLAN1ForCausalLM(Qwen2_5_VLForConditionalGeneration, InternVLAN1Meta
         logits = self.lm_head(hidden_states)
 
         loss = None
-        if labels is not None:
+        velocity_mode = getattr(self.config, 'action_representation', 'trajectory') == 'velocity'
+        if velocity_mode and velocity_target is not None:
+            if velocity_valid is None or not self.get_system1_type().endswith('_async'):
+                raise ValueError('Velocity mode requires an async System 1 and a validity mask')
+            query_states = torch.stack([
+                hidden_states[b, t_s_pos[b] : t_s_pos[b] + self.config.n_query, :]
+                for b in range(hidden_states.shape[0])
+            ])
+            scales = velocity_target.new_tensor([
+                self.config.velocity_linear_scale, self.config.velocity_angular_scale
+            ])
+            normalized_velocity = velocity_target.float() / scales
+            if 'nextdit' in self.get_system1_type():
+                image_pair = torch.stack([traj_images[:, 0], traj_images[:, 1]], dim=1).permute(0, 1, 4, 2, 3)
+                image_pair = (image_pair - self._resnet_mean) / self._resnet_std
+                rgb_dtype = next(self.get_model().rgb_model.parameters()).dtype
+                image_features = self.get_model().rgb_model.get_intermediate_layers(
+                    image_pair.flatten(0, 1).to(rgb_dtype)
+                )[0].unflatten(0, (velocity_target.shape[0], 2))
+                memory_features = self.get_model().memory_encoder(image_features.flatten(1, 2))
+                memory_features = torch.cat([image_features.flatten(1, 2), memory_features], dim=-1)
+                memory_tokens = self.get_model().rgb_resampler(memory_features)
+                condition = torch.cat([memory_tokens, self.get_model().cond_projector(query_states)], dim=1)
+                actions = normalized_velocity.to(condition.dtype).unsqueeze(1)
+                noise = torch.randn_like(actions)
+                indices = torch.randint(self.get_model().noise_scheduler.config.num_train_timesteps,
+                                        (actions.shape[0],), device='cpu')
+                timesteps = self.get_model().noise_scheduler.timesteps[indices].to(condition.device)
+                sigma = self.get_sigmas(timesteps, condition.device, n_dim=actions.ndim, dtype=actions.dtype)
+                noisy_actions = (1 - sigma) * actions + sigma * noise
+                action_features = self.get_model().action_encoder(noisy_actions)
+                action_features += self.get_model().pos_encoding(torch.zeros(
+                    (actions.shape[0], 1), device=actions.device, dtype=torch.long
+                ))
+                flow = self.get_model().traj_dit(x=action_features, timestep=timesteps, z_latents=condition)
+                flow = self.get_model().action_decoder(flow)
+                per_element = (flow.float() - (noise - actions).float()).square()
+                mask = velocity_valid.to(per_element.device, per_element.dtype).view(-1, 1, 1)
+                loss = (per_element * mask).sum() / (mask.sum().clamp_min(1) * 2)
+            elif 'navdp' in self.get_system1_type():
+                images = traj_images.permute(0, 1, 4, 2, 3).contiguous()
+                depths = traj_depths.unsqueeze(-1).contiguous()
+                loss = self.get_model().navdp.forward_vlm_velocity(
+                    query_states, images, depths, normalized_velocity, velocity_valid
+                )
+            else:
+                raise ValueError(f'Unsupported velocity System 1: {self.get_system1_type()}')
+        elif labels is not None:
             traj_hidden_states = []
             for b in range(hidden_states.shape[0]):
                 traj_hidden_states.append(hidden_states[b, t_s_pos[b] : t_s_pos[b] + self.config.n_query, :])
@@ -267,7 +316,7 @@ class InternVLAN1ForCausalLM(Qwen2_5_VLForConditionalGeneration, InternVLAN1Meta
                 indices = (u * self.get_model().noise_scheduler.config.num_train_timesteps).long()
                 timesteps = self.get_model().noise_scheduler.timesteps[indices].to(device=latents.device)
                 sigmas = self.get_sigmas(
-                    timesteps, latents.device, n_dim=relative_poses.shape[-1], dtype=relative_poses.dtype
+                    timesteps, latents.device, n_dim=relative_poses.ndim, dtype=relative_poses.dtype
                 )
 
                 noisy_trajectory = (1 - sigmas) * relative_poses + sigmas * noise
@@ -286,7 +335,7 @@ class InternVLAN1ForCausalLM(Qwen2_5_VLForConditionalGeneration, InternVLAN1Meta
                 loss = F.mse_loss(noise_pred.float(), target.float(), reduction="none")
                 mask = loss_mask.flatten(0, 1)[:, None, None]
                 masked_loss = loss * mask
-                loss = masked_loss.sum() / mask.sum() / (loss.shape[1] * loss.shape[2])
+                loss = masked_loss.sum() / mask.sum().clamp_min(1) / (loss.shape[1] * loss.shape[2])
             elif 'navdp' in self.get_system1_type():
                 if 'async' in self.get_system1_type():
                     cur_images = traj_images.flatten(0, 1)
@@ -363,6 +412,8 @@ class InternVLAN1ForCausalLM(Qwen2_5_VLForConditionalGeneration, InternVLAN1Meta
         num_inference_steps: int = 10,
         num_sample_trajs: int = 32,
     ):
+        if getattr(self.config, 'action_representation', 'trajectory') == 'velocity':
+            raise ValueError('Velocity checkpoint cannot feed a trajectory controller; use a velocity execution adapter')
         if 'nextdit' in self.get_system1_type():
             scheduler = FlowMatchEulerDiscreteScheduler()
             device = traj_latents.device

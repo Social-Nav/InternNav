@@ -1178,6 +1178,13 @@ class DataCollatorForSupervisedDataset(object):
         batch["video_grid_thw"] = video_grid_thw
         batch["position_ids"] = position_ids
 
+        if "velocity_target" in instances[0]:
+            batch['position_ids'] = None
+            batch['t_s_pos'] = t_s_pos
+            for key in ('traj_images', 'traj_depths', 'velocity_target', 'velocity_valid'):
+                batch[key] = torch.stack([instance[key] for instance in instances])
+            return batch
+
         if "traj_images" in instances[0]:
             traj_images, traj_depths, traj_poses = tuple(
                 [instance[key] for instance in instances] for key in ("traj_images", "traj_depths", "traj_poses")
@@ -1317,7 +1324,12 @@ def make_supervised_data_module(tokenizer: transformers.PreTrainedTokenizer, dat
     if data_args.iign_dataset_use:
         train_datasets.append(VLLNDataset(tokenizer=tokenizer, data_args=data_args))
     if data_args.vln_dataset_use:
-        train_datasets.append(NavPixelGoalDataset(tokenizer=tokenizer, data_args=data_args))
+        if getattr(data_args, 'action_representation', 'trajectory') == 'velocity':
+            from .velocity_dataset import VelocityDataset
+
+            train_datasets.append(VelocityDataset(tokenizer=tokenizer, data_args=data_args))
+        else:
+            train_datasets.append(NavPixelGoalDataset(tokenizer=tokenizer, data_args=data_args))
     train_dataset = CombinedDataset(train_datasets, shuffle=False)
     if data_args.data_flatten:
         data_collator = FlattenedDataCollatorForSupervisedDataset(tokenizer=tokenizer)

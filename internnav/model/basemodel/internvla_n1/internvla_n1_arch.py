@@ -10,7 +10,13 @@ MODEL_PATH_TO = "checkpoints"
 def build_navdp(navdp_cfg, memory_size):
     from .navdp import NavDP_Policy_DPT_CriticSum_DAT
 
-    navdp = NavDP_Policy_DPT_CriticSum_DAT(memory_size=memory_size, navdp_version=0.1)
+    velocity_mode = getattr(navdp_cfg, 'action_representation', 'trajectory') == 'velocity'
+    navdp = NavDP_Policy_DPT_CriticSum_DAT(
+        memory_size=memory_size,
+        navdp_version=0.1,
+        predict_size=1 if velocity_mode else 32,
+        action_dim=2 if velocity_mode else 3,
+    )
     navdp.load_model()
     return navdp
 
@@ -121,14 +127,15 @@ class QFormer(nn.Module):
 class InternVLAN1MetaModel:
     def __init__(self, config):
         super(InternVLAN1MetaModel, self).__init__(config)
+        action_dim = 2 if getattr(config, 'action_representation', 'trajectory') == 'velocity' else 3
         if hasattr(config, "system1"):
             self.latent_queries = nn.Parameter(torch.randn(1, config.n_query, config.hidden_size))
 
             if 'nextdit' in config.system1:
                 self.traj_dit, self.noise_scheduler = build_traj_dit(config)
-                self.action_encoder = nn.Linear(3, 384, bias=True)
+                self.action_encoder = nn.Linear(action_dim, 384, bias=True)
                 self.pos_encoding = SinusoidalPositionalEncoding(384)
-                self.action_decoder = nn.Linear(384, 3, bias=True)
+                self.action_decoder = nn.Linear(384, action_dim, bias=True)
                 self.cond_projector = nn.Sequential(
                     nn.Linear(3584, LatentEmbSize), nn.GELU(approximate="tanh"), nn.Linear(LatentEmbSize, LatentEmbSize)
                 )
@@ -149,9 +156,10 @@ class InternVLAN1MetaModel:
         if 'nextdit' in model_args.system1:
             if getattr(self, 'traj_dit', None) is None:
                 self.traj_dit, self.noise_scheduler = build_traj_dit(model_args)
-                self.action_encoder = nn.Linear(3, 384, bias=True)
+                action_dim = 2 if model_args.action_representation == 'velocity' else 3
+                self.action_encoder = nn.Linear(action_dim, 384, bias=True)
                 self.pos_encoding = SinusoidalPositionalEncoding(384)
-                self.action_decoder = nn.Linear(384, 3, bias=True)
+                self.action_decoder = nn.Linear(384, action_dim, bias=True)
 
                 self.cond_projector = nn.Sequential(
                     nn.Linear(3584, LatentEmbSize),
@@ -170,6 +178,14 @@ class InternVLAN1MetaModel:
             raise NotImplementedError
 
         self.config.system1 = model_args.system1
+        self.config.action_representation = model_args.action_representation
+        self.config.velocity_linear_scale = model_args.velocity_linear_scale
+        self.config.velocity_angular_scale = model_args.velocity_angular_scale
+        if model_args.action_representation == 'velocity' and 'nextdit' in model_args.system1:
+            if self.action_encoder.in_features != 2:
+                device, dtype = self.action_encoder.weight.device, self.action_encoder.weight.dtype
+                self.action_encoder = nn.Linear(2, 384, device=device, dtype=dtype)
+                self.action_decoder = nn.Linear(384, 2, device=device, dtype=dtype)
         self.config.n_query = model_args.n_query
         if getattr(self, 'latent_queries', None) is None:
             print("random initiation the latent_queries !!!")

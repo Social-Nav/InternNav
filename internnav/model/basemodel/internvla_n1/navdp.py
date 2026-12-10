@@ -32,11 +32,13 @@ class NavDP_Policy_DPT_CriticSum_DAT(nn.Module):
         navdp_pretrained=None,
         navdp_version=0.0,
         device='cuda:0',
+        action_dim=3,
     ):
         super().__init__()
         self.image_size = image_size
         self.memory_size = memory_size
         self.predict_size = predict_size
+        self.action_dim = action_dim
         self.temporal_depth = temporal_depth
         self.attention_heads = heads
         self.input_channels = channels
@@ -65,7 +67,7 @@ class NavDP_Policy_DPT_CriticSum_DAT(nn.Module):
         )
         self.decoder = nn.TransformerDecoder(decoder_layer=self.decoder_layer, num_layers=self.temporal_depth)
 
-        self.input_embed = nn.Linear(3, token_dim)
+        self.input_embed = nn.Linear(action_dim, token_dim)
         self.cond_pos_embed = nn.Parameter(torch.zeros((1, memory_size * 16 + 2, token_dim), dtype=self.input_dtype))
         self.out_pos_embed = nn.Parameter(torch.zeros((1, predict_size, token_dim), dtype=self.input_dtype))
         self.drop = nn.Dropout(dropout)
@@ -76,7 +78,7 @@ class NavDP_Policy_DPT_CriticSum_DAT(nn.Module):
         )
 
         self.layernorm = nn.LayerNorm(token_dim)
-        self.action_head = nn.Linear(token_dim, 3)
+        self.action_head = nn.Linear(token_dim, action_dim)
         self.critic_head = nn.Linear(token_dim, 1)
 
         self.tgt_mask = (torch.triu(torch.ones(predict_size, predict_size)) == 1).transpose(0, 1)
@@ -310,3 +312,43 @@ class NavDP_Policy_DPT_CriticSum_DAT(nn.Module):
         pg_output = self.layernorm(pg_output)
         noise_pred_pg = self.action_head(pg_output)
         return noise_pred_pg, pg_noise
+
+    def forward_vlm_velocity(self, vlm_tokens, input_images, input_depths, velocity_targets, velocity_valid):
+        """DDPM epsilon loss for one [x_linear, z_angular] action per sample."""
+        if self.action_dim != 2 or self.predict_size != 1:
+            raise ValueError('NavDP velocity mode requires action_dim=2 and predict_size=1')
+        batch_size = velocity_targets.shape[0]
+        vlm_tokens = self.vlm_embed_mlp(vlm_tokens)
+        vlm_embed = self.goal_compressor(vlm_tokens)
+        rgbd_embed = self.rgbd_encoder(input_images, input_depths)
+
+        actions = velocity_targets.to(dtype=self.input_dtype).unsqueeze(1)
+        noise, time_embeds, noisy_action_embed = self.sample_noise(actions)
+        condition = torch.cat([time_embeds, vlm_embed, rgbd_embed], dim=1)
+        condition = self.drop(condition + self.cond_pos_embed[:, :condition.size(1)])
+        action_embed = self.drop(noisy_action_embed + self.out_pos_embed[:, :1])
+        output = self.decoder(tgt=action_embed, memory=condition, tgt_mask=self.tgt_mask)
+        pred_noise = self.action_head(self.layernorm(output))
+
+        mask = velocity_valid.to(pred_noise.device, pred_noise.dtype).view(batch_size, 1, 1)
+        loss = ((pred_noise.float() - noise.float()).square() * mask).sum()
+        loss = loss / (mask.sum().clamp_min(1) * self.action_dim)
+        return loss
+
+    @torch.no_grad()
+    def predict_velocity_async(self, vlm_tokens, input_images, input_depths, sample_num=1):
+        if self.action_dim != 2 or self.predict_size != 1:
+            raise ValueError('NavDP velocity mode requires action_dim=2 and predict_size=1')
+        vlm_tokens = self.vlm_embed_mlp(vlm_tokens)
+        goal_embed = self.goal_compressor(vlm_tokens)
+        rgbd_embed = self.rgbd_encoder(input_images, input_depths)
+        batch = vlm_tokens.shape[0]
+        actions = torch.randn((sample_num * batch, 1, 2), device=vlm_tokens.device, dtype=vlm_tokens.dtype)
+        goal_embed = goal_embed.repeat_interleave(sample_num, dim=0)
+        rgbd_embed = rgbd_embed.repeat_interleave(sample_num, dim=0)
+        self.noise_scheduler.set_timesteps(self.noise_scheduler.config.num_train_timesteps,
+                                           device=vlm_tokens.device)
+        for timestep in self.noise_scheduler.timesteps:
+            pred_noise = self.predict_noise(actions, timestep, goal_embed, rgbd_embed)
+            actions = self.noise_scheduler.step(pred_noise, timestep, actions).prev_sample
+        return actions[:, 0]

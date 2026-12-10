@@ -72,13 +72,19 @@ def load_system1_weights(model, ckpt_dir):
         raise FileNotFoundError(f"no weight shards under {ckpt_dir}")
 
     target = model.get_model()
-    own = set(target.state_dict().keys())
+    own_state = target.state_dict()
+    own = set(own_state)
     picked = {}
     for shard in shards:
         blob = load_file(shard) if shard.endswith('.safetensors') else torch.load(shard, map_location='cpu')
         for k, v in blob.items():
             name = k[len('model.') :] if k.startswith('model.') else k
             if name in own and name.split('.')[0] in SYSTEM1_MODULES:
+                if own_state[name].shape != v.shape:
+                    if name.startswith(('action_encoder.', 'action_decoder.')):
+                        print(f'Reinitialize incompatible velocity head: {name}')
+                        continue
+                    raise ValueError(f'Checkpoint shape mismatch: {name}')
                 picked[name] = v
 
     missing = [n for n in own if n.split('.')[0] in SYSTEM1_MODULES and n not in picked]
@@ -173,6 +179,16 @@ def train(attn_implementation="flash_attention_2"):
 
     parser = transformers.HfArgumentParser((ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
+    data_args.action_representation = model_args.action_representation
+    if model_args.action_representation not in ('trajectory', 'velocity'):
+        raise ValueError('action_representation must be trajectory or velocity')
+    if model_args.action_representation == 'velocity':
+        if model_args.system1 not in ('nextdit_async', 'navdp_async') or data_args.data_flatten or data_args.data_packing or data_args.iign_dataset_use:
+            raise ValueError('Velocity training requires nextdit_async or navdp_async, unpacked VLN-only data')
+        if not (0 < model_args.velocity_linear_scale < float('inf') and 0 < model_args.velocity_angular_scale < float('inf')):
+            raise ValueError('Velocity scales must be positive and finite')
+        if model_args.n_query != 4:
+            raise ValueError('Current velocity collator requires n_query=4')
 
     local_rank = training_args.local_rank
     os.makedirs(training_args.output_dir, exist_ok=True)
@@ -249,9 +265,24 @@ def train(attn_implementation="flash_attention_2"):
     )
 
     if data_args.model_type == "internvla-n1":
+        if model_args.action_representation == 'velocity':
+            model.config.action_representation = 'velocity'
+            model.config.velocity_linear_scale = model_args.velocity_linear_scale
+            model.config.velocity_angular_scale = model_args.velocity_angular_scale
+            core = model.get_model()
+            for name in SYSTEM1_MODULES:
+                if hasattr(core, name):
+                    delattr(core, name)
+            core.config.system1 = model_args.system1
+            core.latent_queries = torch.nn.Parameter(
+                torch.randn(1, model_args.n_query, core.config.hidden_size,
+                            device=core.embed_tokens.weight.device, dtype=core.embed_tokens.weight.dtype)
+            )
         model.get_model().initialize_vision_modules(model_args=model_args)
-        if model_args.system1_ckpt:
+        if model_args.system1_ckpt and model_args.action_representation != 'velocity':
             load_system1_weights(model, model_args.system1_ckpt)
+    elif model_args.action_representation == 'velocity':
+        raise ValueError('Velocity mode requires an InternVLA-N1 System2 checkpoint')
     set_model(model_args, model)
 
     if torch.distributed.get_rank() == 0:

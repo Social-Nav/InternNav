@@ -1,6 +1,6 @@
 # InternVLA-N1 微调流程（8×A100 80G / SocialGen）
 
-面向已经对齐 InternNav LeRobot 格式的自有数据集。数据转换与标签生成（`gen_pixel_goal_labels.py` 等）不在本文范围内。
+面向已经对齐 InternNav LeRobot 格式的自有数据集。基础数据转换与 pixel-goal 标签生成不在本文范围内；新版 Stage2 的速度标签生成见第 9 节。
 
 - 数据集 setting：`height=132`, `pitch_1=30`, `pitch_2=30` → 列名后缀 `132cm_30deg`
 - 第 0-8 节：Stage1（微调 System 2），起点是官方 `InternRobotics/InternVLA-N1-System2`，
@@ -234,7 +234,7 @@ print(data_dict['socialnav_132cm_30_30'])"
 | `dataloader_num_workers` | 12 | 8×12 = 96 进程，128 核够用 |
 
 不建议改的：`per_device_train_batch_size=2`（80G 显存刚好）、`num_history=8`、
-`predict_step_num=32`（接 Stage2 时必须与之一致）、`deepspeed=zero2.json`。
+`predict_step_num=32`（旧轨迹配置；新版 velocity Stage2 使用 1）、`deepspeed=zero2.json`。
 
 **显存预估（单卡 80G）**：参数 bf16 14G + 梯度 14G + ZeRO-2 分片优化器 ~10.5G
 + 激活（9 图/样本 × bs2）~25-35G ≈ **60-75G**。OOM 时优先降 `num_history` 到 6，
@@ -379,7 +379,113 @@ checkpoints/InternVLA-N1-System2-SocialGen/
 
 ---
 
-## 9. Stage2 双系统联合训练
+## 9. Stage2 单步速度训练（当前版本）
+
+当前 `train_dual_system_socialgen.sh` 默认训练单步 `[x_linear, z_angular]`，
+单位分别为 m/s 和 rad/s，不再监督 32 步 `[dx, dy, dyaw]` 轨迹。
+冻结 System 2，训练 System 1 和 `latent_queries`。支持 `nextdit_async`
+（flow matching）和 `navdp_async`（DDPM epsilon loss）。
+
+### 9.1 生成速度标签
+
+从仓库根目录运行，输入路径按本机数据位置修改，输出目录必须尚不存在：
+
+```bash
+python scripts/dataset_converters/generate_velocity_labels.py \
+  --input-root traj_data/social_gen/grscenes \
+  --output-root traj_data/social_gen/grscenes_velocity \
+  --height 132 --pitch 30 --camera-deg 30
+```
+
+输入 parquet 必须包含 `pose.132cm_30deg` 和以秒为单位的 `timestamp`。
+默认将相机 pose 转换到机器人坐标系；若输入已是机器人世界 pose，添加
+`--pose-is-robot-world`。相邻帧通过 SE(2) 对数得到机体前向速度和 yaw 角速度。
+新增 `velocity_target`（两维）、`velocity_valid`（布尔）、`velocity_dt`（秒），
+保留原始列并复制 metadata、RGB 和 depth 等资源，因此需预留数据副本空间。
+
+末帧、非正或过小的时间间隔、非有限速度，以及超过默认 3 m/s 或 8 rad/s
+的标签均无效；阈值可用 `--max-abs-x-linear`、`--max-abs-z-angular` 调整。
+零速度只有在 mask 有效时才是有效停止监督。先检查生成日志的有效比例、最大速度
+和 median dt：3 Hz 数据通常约 0.333 秒，30 Hz 约 0.0333 秒。时间戳错误必须
+修正数据来源，不能用速度 scale 掩盖。
+
+### 9.2 数据与条件输入
+
+`VelocityDataset` 需要 `meta/episodes.jsonl`、速度列、
+`relative_goal_frame_id.132cm_30deg`、`goal.132cm_30deg` 以及 RGB/depth 文件。
+当前两个分支的数据加载均读取深度；深度 PNG 按毫米转米，截断到 5 米。
+本配置要求 RGB/depth 对应 `height=132, pitch_1=pitch_2=30`。
+
+每隔 `sample_step` 帧选参考帧；有目标区间时用现有采样器选择区间内最多 12 个
+当前帧，无目标区间时使用参考帧起的采样步长范围。不同参考区间可以覆盖同一帧。
+System 2 输入参考帧之前的稀疏历史和参考 RGB，并包含 teacher-forced
+pixel-goal 坐标回答；无目标时回答为 `STOP`。System 1 使用参考/当前 RGB 对，
+NavDP 同时使用对应深度，监督目标是当前帧到下一帧的速度。
+`pixel_goal_only` 不再筛掉无 pixel-goal 的速度样本；但上述 goal 列仍必须存在。
+这沿用当前参考帧条件训练方式，不是每个样本都将 reference/current 设为同一帧。
+
+### 9.3 参数与初始化
+
+| 参数 | 新版 Stage2 配置 |
+|---|---|
+| `action_representation` | `velocity`，默认未指定时仍为旧 `trajectory` |
+| `system1` | `nextdit_async` 或 `navdp_async` |
+| `predict_step_num` / 动作维数 | 1 / 2；NavDP 构造时同样设为单步二维 |
+| `velocity_linear_scale` / `velocity_angular_scale` | 均为 **1.0** |
+| `n_query` | 4，当前 collator 的固定约束 |
+| `sample_step` / `num_history` | 1 / 8 |
+| `pixel_goal_only` | `False` |
+| `tune_mm_vision/mlp/llm` | 全 `False` |
+| `data_flatten` / `data_packing` | 均为 `False`；不能混入 IIGN |
+| batch / 累积 / GPU | 2 / 2 / 8，等效 batch 32 |
+| learning rate / epoch | 1e-4 / 3 |
+
+两分支统一在模型入口以 `[linear_scale, angular_scale]` 除目标速度，再计算
+对应扩散损失。默认 1.0 保持物理单位；scale 必须为正且有限，并写入模型 config。
+仅对有效标签平均损失，全无效 batch 为零损失。`num_future_steps` 不用于速度目标生成。
+
+使用 Stage1 输出作为 System 2 起点，目录名必须包含 `internvla-n1-system2`。
+velocity 模式重建 System 1 策略模块和 latent queries，不加载 `system1_ckpt`；
+视觉 backbone 仍依赖 `checkpoints/depth_anything_v2_metric_hypersim_vits.pth`。
+因此不应再用旧版本的 System 1 seeded 张量计数作为启动成功判据。
+
+### 9.4 启动与检查
+
+```bash
+# NextDiT
+VELOCITY_DATA_PATH=traj_data/social_gen/grscenes_velocity \
+SYSTEM2_CKPT=checkpoints/InternVLA-N1-System2-SocialGen \
+SYSTEM1=nextdit_async RUN_NAME=InternVLA-N1-Velocity-NextDiT-SocialGen \
+bash scripts/train/qwenvl_train/train_dual_system_socialgen.sh
+
+# NavDP，使用不同输出目录
+VELOCITY_DATA_PATH=traj_data/social_gen/grscenes_velocity \
+SYSTEM2_CKPT=checkpoints/InternVLA-N1-System2-SocialGen \
+SYSTEM1=navdp_async RUN_NAME=InternVLA-N1-Velocity-NavDP-SocialGen \
+bash scripts/train/qwenvl_train/train_dual_system_socialgen.sh
+```
+
+输出位于 `checkpoints/${RUN_NAME}`。必须使用新的目录，避免 trainer 自动恢复旧
+trajectory checkpoint 或另一个 System 1 变体。相同配置续训可使用原输出目录。
+启动前检查标签有效比例与时间单位、图像和深度是否齐全、Stage1 checkpoint 和
+DAv2 权重是否存在；首个 batch 的 `velocity_target` 应为 `(B, 2)`，
+`velocity_valid` 为 `(B,)`，`traj_images` 为 `(B, 2, 224, 224, 3)`。
+确认 System 2 冻结、System 1 和 latent queries 可训练，loss 和梯度有限。
+不要沿用 Stage1 的交叉熵数值区间或旧轨迹的 `traj_poses` 检查。
+
+CPU 合约测试：
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q tests/unit_test/test_velocity_training.py
+```
+
+完整 checkpoint 的 config 保存 `system1`、`action_representation=velocity`
+以及两个速度 scale。
+
+## 9A. 旧版 Stage2 轨迹训练参考
+
+以下 9.x 小节仅记录 `action_representation=trajectory` 的历史配置，不适用于
+当前 velocity 启动脚本。新版配置以第 9 节为准。
 
 脚本：`scripts/train/qwenvl_train/train_dual_system_socialgen.sh`
 
@@ -528,6 +634,9 @@ print(batch["traj_poses"].shape, batch["traj_poses"].abs().sum())
 ---
 
 ## 10. 排错速查
+
+本表中的 Stage2 轨迹标签、System 1 seeded 计数和 32 步约束仅用于旧 trajectory
+模式；新版 velocity 模式请使用第 9.4 节检查项。
 
 | 症状 | 原因 | 处理 |
 |---|---|---|

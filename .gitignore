@@ -165,3 +165,6 @@ docs/*.pdf
 # local tooling, not part of the repo
 scripts/preflight_train_check.py
 scripts/data/check_dataset_stats.py
+
+# Local training runtime state
+/scripts/train/qwenvl_train/trainer_state.json
