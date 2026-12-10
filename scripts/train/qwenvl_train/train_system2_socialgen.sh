@@ -14,15 +14,14 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 
-# Overrides: CUDA_VISIBLE_DEVICES, BATCH_SIZE, GRAD_ACCUM_STEPS,
-# DEEPSPEED_CONFIG, RUN_NAME, OUTPUT_DIR, MAX_STEPS; Stage2 also SYSTEM2_CKPT.
-# MAX_STEPS > 0 enables a short run with per-step logging and final export only.
+# BENCHMARK_ONLY=1 with MAX_STEPS > 0 measures optimizer updates without exporting weights.
 
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,5,6,7}"
 IFS=, read -r -a gpu_ids <<< "$CUDA_VISIBLE_DEVICES"
 nproc_per_node=${#gpu_ids[@]}
 export TOKENIZERS_PARALLELISM=false
-export OMP_NUM_THREADS=8
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+export SOCIALGEN_DATA_ROOT="${SOCIALGEN_DATA_ROOT:-traj_data/social_gen/grscenes}"
 
 deepspeed="${DEEPSPEED_CONFIG:-scripts/train/qwenvl_train/zero2.json}"
 # Fused AdamW avoids large temporary optimizer allocations.
@@ -46,18 +45,26 @@ turn_sample_repeat=1
 run_name="${RUN_NAME:-InternVLA-N1-System2-SocialGen-10k-1ep-20261107}"
 output_dir="${OUTPUT_DIR:-checkpoints/${run_name}}"
 max_steps="${MAX_STEPS:--1}"
-save_strategy=steps
-logging_steps=10
+num_epochs="${NUM_TRAIN_EPOCHS:-1.0}"
+num_workers="${DATALOADER_NUM_WORKERS:-8}"
+benchmark_only="${BENCHMARK_ONLY:-0}"
+save_strategy="${SAVE_STRATEGY:-steps}"
+logging_steps="${LOGGING_STEPS:-10}"
 if (( max_steps > 0 )); then
+    save_strategy="${SAVE_STRATEGY:-no}"
+    logging_steps="${LOGGING_STEPS:-1}"
+fi
+if [[ "$benchmark_only" == 1 ]]; then
+    (( max_steps > 0 )) || { echo 'BENCHMARK_ONLY=1 requires MAX_STEPS > 0' >&2; exit 1; }
     save_strategy=no
     logging_steps=1
 fi
-printf 'GPUs=%s processes=%s batch/GPU=%s accumulation=%s global_batch=%s epochs=1 max_steps=%s\n' \
+printf 'GPUs=%s processes=%s batch/GPU=%s accumulation=%s global_batch=%s epochs=%s max_steps=%s workers/rank=%s\n' \
     "$CUDA_VISIBLE_DEVICES" "$nproc_per_node" "$batch_size" "$grad_accum_steps" \
-    "$((nproc_per_node * batch_size * grad_accum_steps))" "$max_steps"
+    "$((nproc_per_node * batch_size * grad_accum_steps))" "$num_epochs" "$max_steps" "$num_workers"
 printf 'Dataset=%s\nDeepSpeed=%s\nOutput=%s\n' \
-    "$(readlink -f traj_data/social_gen/grscenes)" "$deepspeed" "$output_dir"
-[[ -d traj_data/social_gen/grscenes ]] || { echo 'Dataset directory missing' >&2; exit 1; }
+    "$(readlink -f "$SOCIALGEN_DATA_ROOT")" "$deepspeed" "$output_dir"
+[[ -d "$SOCIALGEN_DATA_ROOT" ]] || { echo 'Dataset directory missing' >&2; exit 1; }
 [[ -f "$deepspeed" ]] || { echo 'DeepSpeed config missing' >&2; exit 1; }
 
 torchrun --standalone --nnodes=1 --nproc_per_node="$nproc_per_node" \
@@ -84,8 +91,11 @@ torchrun --standalone --nnodes=1 --nproc_per_node="$nproc_per_node" \
     --system1 "none" \
     \
     --output_dir "${output_dir}" \
-    --num_train_epochs 1.0 \
+    --num_train_epochs "${num_epochs}" \
     --max_steps "${max_steps}" \
+    --benchmark_only "${benchmark_only}" \
+    --step_telemetry True \
+    --logging_nan_inf_filter False \
     --seed 42 \
     --data_seed 42 \
     --per_device_train_batch_size ${batch_size} \
@@ -105,7 +115,7 @@ torchrun --standalone --nnodes=1 --nproc_per_node="$nproc_per_node" \
     --logging_steps "${logging_steps}" \
     --model_max_length 8192 \
     --gradient_checkpointing True \
-    --dataloader_num_workers 8 \
+    --dataloader_num_workers "${num_workers}" \
     --run_name "${run_name}" \
     --logging_dir "${output_dir}/tensorboard_logs" \
     --report_to tensorboard

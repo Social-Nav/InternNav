@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import itertools
 import json
 import os
@@ -132,7 +133,7 @@ SCALEVLN_60CM_30_30 = {
 }
 
 SOCIALNAV_132CM_30_30 = {
-    "data_path": "traj_data/social_gen/grscenes",
+    "data_path": os.environ.get("SOCIALGEN_DATA_ROOT") or "traj_data/social_gen/grscenes",
     "height": 132,
     "pitch_1": 30,
     "pitch_2": 30,
@@ -652,8 +653,8 @@ def subsample_trajectory_arclength_capped(points, sample_length=33, interval=TRA
     return resample_trajectory_arclength(points, sample_length=sample_length, interval=interval)
 
 
-def get_annotations_from_lerobot_data(data_path, setting):
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+def get_annotations_from_lerobot_data(data_path, setting, *, strict=False):
+    from concurrent.futures import ThreadPoolExecutor
 
     import pyarrow.parquet as pq
 
@@ -661,7 +662,11 @@ def get_annotations_from_lerobot_data(data_path, setting):
         "axis_align_matrix": [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
         "episodes": [],
     }
-    scene_ids = [d for d in os.listdir(data_path) if os.path.isdir(os.path.join(data_path, d))]
+    scene_ids = sorted(d for d in os.listdir(data_path) if os.path.isdir(os.path.join(data_path, d)))
+    pose_key = f"pose.{setting}"
+    goal_key = f"goal.{setting}"
+    relative_goal_frame_id_key = f"relative_goal_frame_id.{setting}"
+    required_keys = ["action", pose_key, goal_key, relative_goal_frame_id_key]
 
     def process_scene(scene_id):
         scene_path = os.path.join(data_path, scene_id)
@@ -676,20 +681,13 @@ def get_annotations_from_lerobot_data(data_path, setting):
                 scene_path, "data", f"chunk-{ep_id // 1000:03d}", f"episode_{ep_id:06d}.parquet"
             )
 
-            table = pq.read_table(parquet_path)
-            df = table.to_pandas()
-
-            ep_actions = df["action"].tolist()
-
-            pose_key = f"pose.{setting}"
-            goal_key = f"goal.{setting}"
-            relative_goal_frame_id_key = f"relative_goal_frame_id.{setting}"
-
-            required_keys = (pose_key, goal_key, relative_goal_frame_id_key)
+            with pq.ParquetFile(parquet_path) as parquet:
+                df = parquet.read(columns=required_keys).to_pandas()
             missing_keys = [key for key in required_keys if key not in df.columns]
             if missing_keys:
                 raise ValueError(f"Missing columns {missing_keys} in episode {ep_id} for setting {setting}")
 
+            ep_actions = df["action"].tolist()
             ep_poses = df[pose_key].apply(lambda x: x.tolist()).tolist()
             ep_pixel_goals = [
                 [df[relative_goal_frame_id_key][idx].tolist(), df[goal_key][idx].tolist()]
@@ -715,15 +713,19 @@ def get_annotations_from_lerobot_data(data_path, setting):
         return scene_annotations
 
     with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {executor.submit(process_scene, scene_id): scene_id for scene_id in scene_ids}
-        for future in as_completed(futures):
-            scene_id = futures[future]
+        # All training ranks must assign the same integer index to each sample.
+        futures = [(scene_id, executor.submit(process_scene, scene_id)) for scene_id in scene_ids]
+        for scene_id, future in futures:
             try:
                 scene_annotations = future.result()
                 annotations["episodes"].extend(scene_annotations)
             except Exception as e:
+                if strict:
+                    raise RuntimeError(f"Failed to read scene {scene_id} in {data_path}") from e
                 print(f"Error processing scene {scene_id}: {e}")
 
+    if strict and not annotations["episodes"]:
+        raise ValueError(f"No episodes found in {data_path}")
     return annotations
 
 
@@ -746,6 +748,7 @@ class NavPixelGoalDataset(Dataset):
             raise ValueError(f"sample_step must be positive, got {self.sample_step}")
         self.predict_step_num = data_args.predict_step_num
         self.pixel_goal_only = data_args.pixel_goal_only
+        self.load_traj_depth = getattr(data_args, "system1", None) not in ("nextdit", "nextdit_async")
         self.num_future_steps = data_args.num_future_steps
         self.turn_sample_repeat = data_args.turn_sample_repeat
         if self.turn_sample_repeat < 0:
@@ -761,7 +764,8 @@ class NavPixelGoalDataset(Dataset):
 
             data_path = data['data_path']
             setting = f'{height}cm_{pitch_2}deg'
-            annotations = get_annotations_from_lerobot_data(data_path, setting)
+            verify_index = data_path == os.environ.get("SOCIALGEN_DATA_ROOT")
+            annotations = get_annotations_from_lerobot_data(data_path, setting, strict=verify_index)
 
             pixel_goal_list = []
             turn_list = []
@@ -848,7 +852,7 @@ class NavPixelGoalDataset(Dataset):
 
             list_data_dict = pixel_goal_list
             if not self.pixel_goal_only:
-                list_data_dict += turn_list * self.turn_sample_repeat
+                list_data_dict = pixel_goal_list + turn_list * self.turn_sample_repeat
                 list_data_dict += stop_list * 5
             rank0_print(
                 "samples: "
@@ -863,6 +867,19 @@ class NavPixelGoalDataset(Dataset):
             else:
                 rank0_print(f"dataset name: {data}")
 
+            if verify_index:
+                digest = hashlib.sha256()
+                for sample in list_data_dict:
+                    # The frame range identifies the pose slice. Include the image paths,
+                    # instruction and target while avoiding repeated serialization of poses.
+                    identity = (*sample[:-1], sample[-1] is not None)
+                    digest.update(json.dumps(identity, separators=(",", ":")).encode("utf-8"))
+                    digest.update(b"\n")
+                print(
+                    f"SocialGen index rank={os.environ.get('RANK', '0')} root={data_path} "
+                    f"samples={len(list_data_dict)} sha256={digest.hexdigest()}",
+                    flush=True,
+                )
             self.list_data_dict.extend(list_data_dict)
 
         self.num_history = data_args.num_history
@@ -989,7 +1006,8 @@ class NavPixelGoalDataset(Dataset):
                 frame_id = start_frame_id + int(offset)
                 lookdown_image = current_lookdown if offset == 0 else load_rgb(frame_id, pitch_2)
                 traj_images.append(np.asarray(lookdown_image.resize((224, 224))))
-                traj_depths.append(load_depth(frame_id))
+                if self.load_traj_depth:
+                    traj_depths.append(load_depth(frame_id))
 
         history_imgs = "<image>\n" * len(history_id)
 
@@ -1070,7 +1088,8 @@ class NavPixelGoalDataset(Dataset):
                 traj_poses_gt.append(torch.tensor(rel_pose_resample))
 
             data_dict["traj_images"] = traj_images
-            data_dict["traj_depths"] = torch.stack(traj_depths)
+            if self.load_traj_depth:
+                data_dict["traj_depths"] = torch.stack(traj_depths)
             data_dict["traj_poses"] = torch.stack(traj_poses_gt)
         return data_dict
 
@@ -1179,8 +1198,8 @@ class DataCollatorForSupervisedDataset(object):
         batch["position_ids"] = position_ids
 
         if "traj_images" in instances[0]:
-            traj_images, traj_depths, traj_poses = tuple(
-                [instance[key] for instance in instances] for key in ("traj_images", "traj_depths", "traj_poses")
+            traj_images, traj_poses = tuple(
+                [instance[key] for instance in instances] for key in ("traj_images", "traj_poses")
             )
             video_frame_num = []
             max_len = max(img.shape[0] for img in traj_images)
@@ -1190,32 +1209,32 @@ class DataCollatorForSupervisedDataset(object):
             # import pdb; pdb.set_trace()
             for idx in range(len(traj_images)):
                 t_img = traj_images[idx]
-                t_depth = traj_depths[idx]
                 t_pose = traj_poses[idx]
                 n_frames = t_img.shape[0]
                 video_frame_num.append(n_frames)
                 if n_frames < max_len:
                     pad_len = max_len - n_frames
                     last_img = t_img[-1]
-                    last_depth = t_depth[-1]
                     last_pose = t_pose[-1]
                     padding_img = last_img.unsqueeze(0).repeat(pad_len, 1, 1, 1)
-                    padding_depth = last_depth.unsqueeze(0).repeat(pad_len, 1, 1)
                     padding_pose = last_pose.unsqueeze(0).repeat(pad_len, 1, 1)
                     padded_img = torch.cat([t_img, padding_img], dim=0)
-                    padded_depth = torch.cat([t_depth, padding_depth], dim=0)
                     padded_pose = torch.cat([t_pose, padding_pose], dim=0)
                 else:
                     padded_img = t_img
-                    padded_depth = t_depth
                     padded_pose = t_pose
                 traj_image_batch.append(padded_img)
-                traj_depth_batch.append(padded_depth)
+                if "traj_depths" in instances[0]:
+                    depth = instances[idx]["traj_depths"]
+                    if n_frames < max_len:
+                        depth = torch.cat([depth, depth[-1:].expand(max_len - n_frames, -1, -1)])
+                    traj_depth_batch.append(depth)
                 traj_pose_batch.append(padded_pose)
             batch['position_ids'] = None
             batch['t_s_pos'] = t_s_pos
             batch['traj_images'] = torch.stack(traj_image_batch)
-            batch['traj_depths'] = torch.stack(traj_depth_batch)
+            if traj_depth_batch:
+                batch['traj_depths'] = torch.stack(traj_depth_batch)
             batch['traj_poses'] = torch.stack(traj_pose_batch)
             batch['video_frame_num'] = torch.tensor(video_frame_num)
 

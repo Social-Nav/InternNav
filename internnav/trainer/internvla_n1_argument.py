@@ -50,6 +50,8 @@ class DataArguments:
 
 @dataclass
 class TrainingArguments(transformers.TrainingArguments):
+    benchmark_only: bool = field(default=False, metadata={"help": "Run a short benchmark without saving model weights."})
+    step_telemetry: bool = field(default=False, metadata={"help": "Emit rank-zero timing and memory at training log steps."})
     cache_dir: Optional[str] = field(default=None)
     optim: str = field(default="adamw_torch")
     model_max_length: int = field(

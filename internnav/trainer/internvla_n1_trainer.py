@@ -14,10 +14,12 @@
 #    See the License for the specific language governing permissions and
 #    limitations under the License.
 
+import json
 import logging
 import os
 import pathlib
 import sys
+import time
 from pathlib import Path
 from typing import Dict
 
@@ -59,6 +61,37 @@ SYSTEM1_MODULES = (
     'navdp',
     'latent_queries',
 )
+
+
+class StepTelemetry(transformers.TrainerCallback):
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if not state.is_world_process_zero or not logs or "loss" not in logs:
+            return
+        record = {
+            "step": state.global_step,
+            "timestamp": time.time(),
+            "monotonic": time.perf_counter(),
+            "loss": logs["loss"],
+            "grad_norm": logs.get("grad_norm"),
+            "peak_allocated_mib": torch.cuda.max_memory_allocated() / 2**20,
+            "peak_reserved_mib": torch.cuda.max_memory_reserved() / 2**20,
+        }
+        if "data_fetch_seconds" in logs:
+            record["data_fetch_seconds"] = logs["data_fetch_seconds"]
+        print("SOCIALGEN_STEP " + json.dumps(record), flush=True)
+
+
+class BenchmarkTrainer(Trainer):
+    def get_batch_samples(self, epoch_iterator, num_batches, device):
+        start = time.perf_counter()
+        batch = super().get_batch_samples(epoch_iterator, num_batches, device)
+        self.data_fetch_seconds = time.perf_counter() - start
+        return batch
+
+    def log(self, logs, start_time=None):
+        if "loss" in logs:
+            logs = {**logs, "data_fetch_seconds": self.data_fetch_seconds}
+        return super().log(logs, start_time)
 
 
 def load_system1_weights(model, ckpt_dir):
@@ -175,6 +208,12 @@ def train(attn_implementation="flash_attention_2"):
 
     parser = transformers.HfArgumentParser((ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
+    data_args.system1 = model_args.system1
+    if training_args.benchmark_only:
+        if training_args.max_steps <= 0:
+            raise ValueError("benchmark_only requires a positive max_steps")
+        training_args.save_strategy = transformers.trainer_utils.SaveStrategy.NO
+        training_args.logging_nan_inf_filter = False
 
     local_rank = training_args.local_rank
     os.makedirs(training_args.output_dir, exist_ok=True)
@@ -201,9 +240,8 @@ def train(attn_implementation="flash_attention_2"):
             attn_implementation=attn_implementation,
             torch_dtype=(torch.bfloat16 if training_args.bf16 else None),
         )
-        data_args.image_processor = AutoProcessor.from_pretrained(
-            model_args.model_name_or_path,
-        ).image_processor
+        processor = AutoProcessor.from_pretrained(model_args.model_name_or_path)
+        data_args.image_processor = processor.image_processor
         data_args.model_type = "internvla-n1"
     elif "qwen2.5" in model_args.model_name_or_path.lower():
         model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
@@ -264,7 +302,15 @@ def train(attn_implementation="flash_attention_2"):
         data_module = make_supervised_data_module_packed(tokenizer=tokenizer, data_args=data_args)  # noqa: F821
     else:
         data_module = make_supervised_data_module(tokenizer=tokenizer, data_args=data_args)
-    trainer = Trainer(model=model, processing_class=tokenizer, args=training_args, **data_module)
+    trainer_cls = BenchmarkTrainer if training_args.benchmark_only else Trainer
+    processing_class = tokenizer
+    if data_args.model_type == "internvla-n1":
+        # Make each dual-system checkpoint independently loadable for RGB inputs.
+        processor.tokenizer = tokenizer
+        processing_class = processor
+    trainer = trainer_cls(model=model, processing_class=processing_class, args=training_args, **data_module)
+    if training_args.step_telemetry or training_args.benchmark_only:
+        trainer.add_callback(StepTelemetry())
     from tabulate import tabulate
 
     if trainer.is_world_process_zero():
@@ -272,13 +318,16 @@ def train(attn_implementation="flash_attention_2"):
         for i, (n, p) in enumerate(trainer.model.named_parameters()):
             stat.append([i, n, p.shape, p.requires_grad])
         print(tabulate(stat, headers=["idx", "name", "shape", "trainable"]))
-    if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
+    if not training_args.benchmark_only and list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
         logging.info("checkpoint found, resume training")
         trainer.train(resume_from_checkpoint=True)
     else:
         trainer.train()
     trainer.save_state()
-    data_args.image_processor.save_pretrained(training_args.output_dir)
+    if training_args.benchmark_only:
+        return
+    if trainer.is_world_process_zero():
+        data_args.image_processor.save_pretrained(training_args.output_dir)
 
     model.config.use_cache = True
 

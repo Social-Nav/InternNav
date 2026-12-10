@@ -32,6 +32,7 @@ from diffusers.models.normalization import (
     RMSNorm,
 )
 from diffusers.utils import is_torch_version, logging
+from diffusers.utils.import_utils import compare_versions
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
@@ -99,9 +100,11 @@ class LuminaNextDiTBlock(nn.Module):
             processor=LuminaAttnProcessor2_0(),
         )
 
+        # Diffusers 0.33 moved the gated FFN's 2/3 width adjustment to the caller.
+        inner_dim = 8 * dim // 3 if compare_versions("diffusers", ">=", "0.33.0") else 4 * dim
         self.feed_forward = LuminaFeedForward(
             dim=dim,
-            inner_dim=4 * dim,
+            inner_dim=inner_dim,
             multiple_of=multiple_of,
             ffn_dim_multiplier=ffn_dim_multiplier,
         )
@@ -292,9 +295,11 @@ class LuminaNextDiT2DModel(ModelMixin, ConfigMixin):
 
         assert (hidden_size // num_attention_heads) % 4 == 0, "2d rope needs head dim to be divisible by 4"
 
-    def _set_gradient_checkpointing(self, module, value=False):
-        if hasattr(module, "gradient_checkpointing"):
-            module.gradient_checkpointing = value
+    if not hasattr(ModelMixin, "_set_gradient_checkpointing"):
+        # Diffusers 0.32 calls a per-module hook. In 0.33 the mixin handles it.
+        def _set_gradient_checkpointing(self, module, value=False):
+            if hasattr(module, "gradient_checkpointing"):
+                module.gradient_checkpointing = value
 
     def forward(
         self,
