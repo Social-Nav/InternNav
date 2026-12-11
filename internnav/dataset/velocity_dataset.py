@@ -17,7 +17,6 @@ from .internvla_n1_lerobot_dataset import (
     get_rope_index_2,
     get_rope_index_25,
     preprocess_qwen_2_visual,
-    select_trajectory_frame_offsets,
 )
 
 
@@ -46,7 +45,7 @@ def _read_jsonl(path):
 
 
 class VelocityDataset(Dataset):
-    """All sampled frames; pixel-goal and discrete action labels are unused."""
+    """One frame/velocity pair per sampled frame and instruction."""
 
     def __init__(self, tokenizer: transformers.PreTrainedTokenizer, data_args):
         self.tokenizer = tokenizer
@@ -76,17 +75,11 @@ class VelocityDataset(Dataset):
                     for instruction in episode['tasks'][0].split('<INSTRUCTION_SEP>'):
                         for ref_frame in range(0, length, step):
                             relative_id = int(ref_ids[ref_frame])
-                            if relative_id < 0:
-                                offsets = np.arange(min(step, length - ref_frame), dtype=np.int64)
-                            else:
-                                interval_len = min(relative_id, length - ref_frame - 1)
-                                offsets = select_trajectory_frame_offsets(interval_len, max_frames=12)
-                            for offset in offsets:
-                                frame = ref_frame + int(offset)
-                                coords = goals[ref_frame].tolist() if relative_id >= 0 else None
-                                self.samples.append((video, ep_id, height, p1, instruction, ref_frame, frame))
-                                self.targets.append((targets[frame], valid[frame]))
-                                self.goal_coords.append(coords)
+                            coords = goals[ref_frame].tolist() if relative_id >= 0 else None
+                            # Keep both visual slots on the labeled frame, without interval expansion.
+                            self.samples.append((video, ep_id, height, p1, instruction, ref_frame, ref_frame))
+                            self.targets.append((targets[ref_frame], valid[ref_frame]))
+                            self.goal_coords.append(coords)
         if not self.samples or not any(valid for _, valid in self.targets):
             raise ValueError(f'No velocity episodes found under {data_args.vln_data_path}')
 

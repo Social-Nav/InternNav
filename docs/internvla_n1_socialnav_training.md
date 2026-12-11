@@ -416,13 +416,14 @@ python scripts/dataset_converters/generate_velocity_labels.py \
 当前两个分支的数据加载均读取深度；深度 PNG 按毫米转米，截断到 5 米。
 本配置要求 RGB/depth 对应 `height=132, pitch_1=pitch_2=30`。
 
-每隔 `sample_step` 帧选参考帧；有目标区间时用现有采样器选择区间内最多 12 个
-当前帧，无目标区间时使用参考帧起的采样步长范围。不同参考区间可以覆盖同一帧。
-System 2 输入参考帧之前的稀疏历史和参考 RGB，并包含 teacher-forced
-pixel-goal 坐标回答；无目标时回答为 `STOP`。System 1 使用参考/当前 RGB 对，
-NavDP 同时使用对应深度，监督目标是当前帧到下一帧的速度。
+每隔 `sample_step=3` 帧选一个当前帧（0、3、6 等），每条指令下每个选中帧
+只生成一个样本，与 parquet 同一行的 velocity_target 和有效性 mask 一一对应。
+不展开目标区间、不构造轨迹、不插值，也不将速度重算为跨 3 帧的平均值。
+System 2 输入当前帧之前的稀疏历史和当前 RGB，并包含 teacher-forced
+pixel-goal 坐标回答；无目标时回答为 `STOP`。System 1 的参考/当前槽位使用同一帧，
+NavDP 同时使用对应深度，监督目标仍是当前帧到下一原始帧的速度。
 `pixel_goal_only` 不再筛掉无 pixel-goal 的速度样本；但上述 goal 列仍必须存在。
-这沿用当前参考帧条件训练方式，不是每个样本都将 reference/current 设为同一帧。
+历史图像只提供上下文，不产生额外速度样本。
 
 ### 9.3 参数与初始化
 
@@ -433,7 +434,7 @@ NavDP 同时使用对应深度，监督目标是当前帧到下一帧的速度�
 | `predict_step_num` / 动作维数 | 1 / 2；NavDP 构造时同样设为单步二维 |
 | `velocity_linear_scale` / `velocity_angular_scale` | 均为 **1.0** |
 | `n_query` | 4，当前 collator 的固定约束 |
-| `sample_step` / `num_history` | 1 / 8 |
+| `sample_step` / `num_history` | 3 / 8 |
 | `pixel_goal_only` | `False` |
 | `tune_mm_vision/mlp/llm` | 全 `False` |
 | `data_flatten` / `data_packing` | 均为 `False`；不能混入 IIGN |

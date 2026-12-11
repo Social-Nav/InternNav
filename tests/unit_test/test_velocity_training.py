@@ -73,6 +73,29 @@ def test_single_step_sigma_broadcast_and_mask_gradient():
         assert not grad[~torch.tensor(valid)].any()
 
 
+@pytest.mark.parametrize('relative_id', [-1, 0, 6])
+def test_stride_three_preserves_frame_velocity_pairs(tmp_path, relative_id):
+    meta = tmp_path / 'scene/meta/episodes.jsonl'
+    meta.parent.mkdir(parents=True)
+    meta.touch()
+    targets = np.arange(14).reshape(7, 2)
+    flags = np.array([True] * 6 + [False])
+    goals = targets + 100
+    ns = dict(Dataset=object, transformers=SimpleNamespace(PreTrainedTokenizer=object), Path=Path,
+              get_rope_index_25=None, get_rope_index_2=None, np=np,
+              data_list=lambda _: [dict(data_path=str(tmp_path), height=132, pitch_1=30, pitch_2=30)],
+              _read_jsonl=lambda _: [dict(episode_index=0, length=7, tasks=['navigate'])],
+              read_velocity_episode=lambda *_: (targets, flags, np.full(7, relative_id), goals))
+    cls = load_node('internnav/dataset/velocity_dataset.py', 'VelocityDataset', ns)
+    args = SimpleNamespace(num_history=8, model_type='internvla-n1', sample_step=3,
+                           vln_data_path=None, vln_dataset_use='test')
+    dataset = cls(None, args)
+    assert [item[-2:] for item in dataset.samples] == [(0, 0), (3, 3), (6, 6)]
+    np.testing.assert_array_equal([target for target, _ in dataset.targets], targets[::3])
+    assert [bool(valid) for _, valid in dataset.targets] == [True, True, False]
+    assert dataset.goal_coords == (goals[::3].tolist() if relative_id >= 0 else [None] * 3)
+
+
 def test_velocity_collator_appends_queries_and_batches_targets():
     ns = dict(torch=torch, dataclass=dataclass, transformers=SimpleNamespace(PreTrainedTokenizer=object),
               Dict=Dict, List=List, Sequence=Sequence, Tuple=Tuple, IGNORE_INDEX=-100, TRAJ_TOKEN_INDEX=151667)

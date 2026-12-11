@@ -74,7 +74,7 @@ torchrun --standalone --nnodes=1 --nproc_per_node=8 \
     --data_augmentation True \
     --resize_h 384 \
     --resize_w 384 \
-    --sample_step 1 \
+    --sample_step 3 \
     --num_future_steps 10 \
     --predict_step_num 1 \
     --pixel_goal_only False \
